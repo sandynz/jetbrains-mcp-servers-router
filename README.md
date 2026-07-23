@@ -59,6 +59,20 @@ Refer to your coding agent's documentation for the exact `/mcp add` syntax.
 
 If you start another JetBrains IDE during development, or an IDE restart changes its MCP port, run `/mcp reload` (or the equivalent operation in your coding agent) to refresh the MCP tool list.
 
+### Codex
+
+Add the router to `~/.codex/config.toml` as a stdio MCP server:
+
+```toml
+[mcp_servers.jetbrains-mcp]
+command = "uv"
+args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+startup_timeout_sec = 600
+tool_timeout_sec = 600
+```
+
+`startup_timeout_sec` controls how long Codex waits for the router to start, initialize, and return its tool list. `tool_timeout_sec` applies only after registration, to individual tool calls; it does not extend the startup timeout. Restart the Codex session after changing this configuration so its MCP tool catalog is rebuilt.
+
 ## Environment Variables
 
 | Variable | Default | Description |

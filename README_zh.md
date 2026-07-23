@@ -59,6 +59,20 @@ uv run /path/to/jetbrains-mcp-servers-router/router.py
 
 如果开发过程中额外启动了新的 JetBrains IDE，或者某个 IDE 重启后 MCP 端口发生变化，可以在 coding agent 中执行 `/mcp reload`（或等效操作）刷新 MCP tool 列表。
 
+### Codex
+
+在 `~/.codex/config.toml` 中将路由器配置为 stdio MCP Server：
+
+```toml
+[mcp_servers.jetbrains-mcp]
+command = "uv"
+args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+startup_timeout_sec = 600
+tool_timeout_sec = 600
+```
+
+`startup_timeout_sec` 控制 Codex 等待路由器启动、初始化并返回工具列表的时长。`tool_timeout_sec` 仅作用于注册完成后的单次工具调用，不能延长启动超时。修改此配置后需要重启 Codex session，才能重新建立 MCP 工具目录。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
