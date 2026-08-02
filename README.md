@@ -2,7 +2,7 @@
 
 A single-file Python MCP server that routes tool calls to the correct JetBrains IDE based on the active project path.
 
-> **Chinese README**: [README_zh.md](README_zh.md)
+> **简体中文**: [README_zh.md](README_zh.md)
 
 ---
 
