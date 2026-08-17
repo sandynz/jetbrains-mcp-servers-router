@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["httpx>=0.27", "mcp>=1.0"]
+# dependencies = ["httpx>=0.27", "mcp>=1.0,<2"]
 # ///
 """Unit tests for jetbrains-mcp-servers-router router.py internal logic."""
 
