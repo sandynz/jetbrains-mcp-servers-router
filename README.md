@@ -90,6 +90,7 @@ tool_timeout_sec = 600
 | `JBMCP_DEBUG` | `debug` | `false` | Set to `1` to enable debug logging |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | Log file path (logs go to stderr **and** the file); set to an empty string to disable file logging |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | Config file path |
+| `JBMCP_DENY_TOOLS` | `denyTools` | none | Tool names the router keeps from the client, comma-separated; see [Excluded Tools](#excluded-tools) |
 
 ## Config File
 
@@ -108,6 +109,22 @@ The same settings can be given in a JSON file, so they live with the router inst
 - **Types**: the file is JSON, so each value must have the JSON type of the example above, not the text form used in an environment variable. `"portStart": "64342"` is rejected, and a setting that can be disabled takes `null` in the file where the environment variable takes `none` (`"readTimeout": null`).
 - **Mistakes are reported, not fatal**: an unknown key or an invalid value is logged as a warning and that setting falls back to its default; a file that is not a valid JSON object is ignored altogether. The warnings are written once at startup, to stderr and to the log file. An invalid *environment variable* still stops the router, as before.
 - **Paths** are used as given: `~` is not expanded, same as with the environment variables.
+
+## Excluded Tools
+
+Some JetBrains tools are best kept out of an agent's hands — `execute_tool`, for one, runs terminal commands and run configurations inside the IDE. `denyTools` removes named tools on the router's side, so that no agent connected through it can use them:
+
+```json
+{
+  "denyTools": ["execute_tool"]
+}
+```
+
+An excluded tool is gone for the client in both directions: it is left out of the tool list, and calling it anyway is answered with an error (`isError: true`) that says it is excluded. The refusal comes before any routing, so such a call neither reaches an IDE nor makes the router look for one.
+
+The list only applies to what the client sees and calls. The router's own requests to the IDEs — it asks `get_repositories` to find out which IDE has a project open — are not affected, so even listing `get_repositories` does not break routing.
+
+Nothing is excluded unless you list it; in the environment the names are comma-separated (`JBMCP_DENY_TOOLS=execute_tool,another_tool`).
 
 ## Router Timeout
 

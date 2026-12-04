@@ -178,6 +178,7 @@ NO_ENV = {  # unset every JBMCP_* variable, so defaults really are defaults
     "JBMCP_TIMEOUT_GRACE": None,
     "JBMCP_DEBUG": None,
     "JBMCP_LOG_FILE": None,
+    "JBMCP_DENY_TOOLS": None,
 }
 
 
@@ -1175,6 +1176,193 @@ async def t24_sdk_handler_reports_iserror():
         reset()
 
 
+# Deny-tools helper. What one IDE offers; the middle and the last are real tool names.
+IDE_TOOLS = [
+    {"name": "get_file_text_by_path", "inputSchema": {"type": "object"}},
+    {"name": "execute_tool", "inputSchema": {"type": "object"}},
+    {"name": "get_repositories", "inputSchema": {"type": "object"}},
+]
+
+
+def deny_config(tmp, *names):
+    """A config file that denies ``names`` and keeps the route cache inside ``tmp``.
+
+    The cache path goes into the config on purpose: a test that routes would otherwise
+    write whatever cache file the settings name, which is the real one when no
+    JBMCP_CACHE is set.
+    """
+    return write_config(
+        Path(tmp) / "config.json",
+        {"denyTools": list(names), "cachePath": str(Path(tmp) / "cache.json")},
+    )
+
+
+@contextmanager
+def stub_ide(tools):
+    """A single IDE on port 9963 that offers ``tools`` and owns whatever project is asked.
+
+    Yields the mocked HTTP client, which records every request the router sends. Enter
+    it after ``settings_from``, which reloads the settings and with them the port range.
+    """
+    old_start, old_count = router._PORT_START, router._PORT_COUNT
+    router._PORT_START, router._PORT_COUNT = 9963, 1
+    reset()
+    router._session_ids["http://127.0.0.1:9963/stream"] = "s1"  # no handshake needed
+
+    async def smart_post(target_url, **kw):
+        rpc = kw["json"]
+        if rpc["method"] == "tools/list":
+            return make_json_resp({"tools": tools}, url=target_url)
+        if rpc["params"].get("name") == "get_repositories":
+            return make_json_resp(
+                {"isError": False, "structuredContent": {"roots": []}}, url=target_url
+            )
+        return make_json_resp({"content": [{"type": "text", "text": "ok"}]}, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+    try:
+        yield mock
+    finally:
+        router._PORT_START, router._PORT_COUNT = old_start, old_count
+        reset()
+
+
+# ── T53: denyTools is read from the config file or the environment ───────────
+def t53_deny_tools_setting():
+    print("T53: denyTools is read from the config file or JBMCP_DENY_TOOLS")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "config.json"
+
+        with settings_from(_NO_CONFIG, **NO_ENV):
+            assert router._DENY_TOOLS == frozenset(), router._DENY_TOOLS
+            print(f"  {P} off by default: nothing is kept from the client")
+
+        write_config(config, {"denyTools": ["execute_tool", "run_configuration", "execute_tool"]})
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
+            assert router._DENY_TOOLS == frozenset({"execute_tool", "run_configuration"})
+            print(f"  {P} config file: a list of names; duplicates collapse")
+
+        write_config(config, {"denyTools": []})
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [] and router._DENY_TOOLS == frozenset()
+            print(f"  {P} an empty list keeps nothing back, like the default")
+
+        write_config(config, {"denyTools": ["run_configuration"]})
+        with settings_from(
+            config, **(NO_ENV | {"JBMCP_DENY_TOOLS": "execute_tool, get_repositories ,"})
+        ):
+            assert router._DENY_TOOLS == frozenset({"execute_tool", "get_repositories"})
+            print(f"  {P} JBMCP_DENY_TOOLS: comma-separated, and it overrides the file")
+
+        for bad in ("execute_tool", {"name": "execute_tool"}, ["execute_tool", ""], ["x", 7]):
+            write_config(config, {"denyTools": bad})
+            with settings_from(config, **NO_ENV) as problems:
+                assert router._DENY_TOOLS == frozenset(), (bad, router._DENY_TOOLS)
+                assert len(problems) == 1 and "'denyTools'" in problems[0], (bad, problems)
+                print(f"  {P} denyTools={bad!r}: reported and ignored, nothing kept back")
+    print()
+
+
+# ── T54: denied tools are left out of the tool list ──────────────────────────
+async def t54_denied_tools_are_left_out_of_the_list():
+    print("T54: denied tools are left out of the tool list")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert names == ["get_file_text_by_path", "get_repositories"], names
+            probed = {call.args[0] for call in mock.post.call_args_list}
+            assert probed == {"http://127.0.0.1:9963/stream"}, probed
+            print(f"  {P} execute_tool is gone; the other two are still offered")
+
+        with settings_from(_NO_CONFIG, **NO_ENV), stub_ide(IDE_TOOLS):
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert names == [tool["name"] for tool in IDE_TOOLS], names
+            print(f"  {P} without denyTools, the same IDE's list comes through complete\n")
+
+
+# ── T55: a call to a denied tool is refused before any routing ───────────────
+async def t55_denied_tool_call_is_refused_without_routing():
+    print("T55: a call to a denied tool is refused before any routing")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            result = await router.handle_call_tool(
+                "execute_tool", {"projectPath": _fake_path("project_a"), "command": "make"}
+            )
+            assert isinstance(result, types.CallToolResult), type(result)
+            assert result.isError is True, "the client must see the refusal as an error"
+            assert "execute_tool" in result.content[0].text, result.content[0].text
+            assert "denyTools" in result.content[0].text, result.content[0].text
+            assert not mock.post.called, "a refused call must not reach an IDE or probe"
+            assert not router._route_cache, "a refused call must not route or cache anything"
+            print(f"  {P} isError=True naming the tool and the setting")
+            print(f"  {P} no HTTP request sent: nothing probed, nothing routed\n")
+
+
+# ── T56: routing still works when the probing tool itself is denied ───────────
+async def t56_probes_survive_denying_the_probe_tool():
+    print("T56: routing still works when the probing tool itself is denied")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "get_repositories")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS):
+            project = _fake_path("project_a")
+            # Discovery asks the IDE through get_repositories; that must keep working.
+            url = await router._route(project)
+            assert url == "http://127.0.0.1:9963/stream", url
+            assert router._norm(project) in router._route_cache
+
+            result = await router.handle_call_tool("get_file_text_by_path", {"projectPath": project})
+            assert result.isError is False and result.content[0].text == "ok"
+
+            refused = await router.handle_call_tool("get_repositories", {"projectPath": project})
+            assert refused.isError is True, "the client still cannot call it"
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert "get_repositories" not in names, names
+            print(f"  {P} the router's own probes are not subject to denyTools")
+            print(f"  {P} other tools route as usual; the client cannot call the probe tool\n")
+
+
+# ── T57: through the SDK, a denied tool is neither listed nor callable ────────
+async def t57_sdk_handler_refuses_denied_tool():
+    print("T57: through the SDK, a denied tool is neither listed nor callable")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            list_handler = router.server.request_handlers[types.ListToolsRequest]
+            call_handler = router.server.request_handlers[types.CallToolRequest]
+
+            listed = await list_handler(types.ListToolsRequest(method="tools/list"))
+            assert [tool.name for tool in listed.root.tools] == [
+                "get_file_text_by_path",
+                "get_repositories",
+            ]
+
+            response = await call_handler(
+                types.CallToolRequest(
+                    method="tools/call",
+                    params=types.CallToolRequestParams(
+                        name="execute_tool",
+                        arguments={"projectPath": _fake_path("project_a")},
+                    ),
+                )
+            )
+            assert response.root.isError is True, "the client must see the refusal as an error"
+            assert "execute_tool" in response.root.content[0].text
+
+            forwarded = [
+                call.kwargs["json"]["params"]["name"]
+                for call in mock.post.call_args_list
+                if call.kwargs["json"]["method"] == "tools/call"
+            ]
+            assert forwarded == [], f"tools/call requests reached the IDE: {forwarded}"
+            print(f"  {P} tools/list leaves it out; tools/call answers isError=True")
+            print(f"  {P} no tools/call for the denied tool reaches any IDE\n")
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
@@ -1208,8 +1396,13 @@ async def run():
     await t22_embedded_resource_block()
     await t23_unknown_block_falls_back_to_json()
     await t24_sdk_handler_reports_iserror()
+    t53_deny_tools_setting()
+    await t54_denied_tools_are_left_out_of_the_list()
+    await t55_denied_tool_call_is_refused_without_routing()
+    await t56_probes_survive_denying_the_probe_tool()
+    await t57_sdk_handler_refuses_denied_tool()
     print("=" * 55)
-    print("All 31 tests PASSED \u2705")
+    print("All 36 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())

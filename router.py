@@ -34,6 +34,7 @@ JBMCP_DEBUG            Set to 1 to include DEBUG messages on stderr
 JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.log);
                          set to empty string to disable file logging
 JBMCP_CONFIG           Config file path    (default: ~/.jetbrains-mcp-router/config.json)
+JBMCP_DENY_TOOLS       Tool names to keep from the client, comma-separated (default: none)
 
 Config file
 -----------
@@ -132,6 +133,15 @@ def _to_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _to_tool_names(value: Any, name: str) -> frozenset[str]:
+    """Validate a list of tool names, the form ``denyTools`` takes in the config file."""
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item for item in value
+    ):
+        raise ValueError(f"{name} must be a list of non-empty tool names, got {value!r}")
+    return frozenset(value)
+
+
 # Environment variables are plain text, so they are turned into a value first.
 
 
@@ -158,6 +168,11 @@ def _optional_float_from_text(raw: str, name: str) -> float | None:
         raise ValueError(f"{name} must be a number or 'none', got {raw!r}") from exc
 
 
+def _tool_names_from_text(raw: str, name: str) -> list[str]:
+    """Read a comma-separated list of tool names from an environment variable."""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 # How to read each validator's value from an environment variable. A validator that is
 # not listed takes the text as it is.
 _TEXT_PARSERS: dict[Callable[[Any, str], Any], Callable[[str, str], Any]] = {
@@ -166,6 +181,7 @@ _TEXT_PARSERS: dict[Callable[[Any, str], Any], Callable[[str, str], Any]] = {
     _to_positive_float: _float_from_text,
     _to_optional_float: _optional_float_from_text,
     _to_timeout_grace: _optional_float_from_text,
+    _to_tool_names: _tool_names_from_text,
 }
 
 
@@ -215,7 +231,7 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
     """
     global _PORT_START, _PORT_COUNT, _HOST, _CACHE_PATH, _DEFAULT_PROJECT, _DEBUG
     global _CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS, _WRITE_TIMEOUT_SECONDS
-    global _POOL_TIMEOUT_SECONDS, _TIMEOUT_GRACE_SECONDS, _LOG_FILE
+    global _POOL_TIMEOUT_SECONDS, _TIMEOUT_GRACE_SECONDS, _LOG_FILE, _DENY_TOOLS
 
     def take(env, key, default, convert=_to_str, **flags):
         looked_up.add(key)
@@ -267,6 +283,9 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
         empty_means_unset=False,
     )
     _DEBUG = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
+
+    # Tools kept from the client; nothing is kept back unless this is set.
+    _DENY_TOOLS = take("JBMCP_DENY_TOOLS", "denyTools", [], _to_tool_names)
     return looked_up
 
 
@@ -808,8 +827,26 @@ async def handle_list_tools() -> list[types.Tool]:
             f"No JetBrains IDE found in ports {_PORT_START}–{_PORT_START + _PORT_COUNT - 1}. "
             "Start an IDE with MCP server enabled."
         )
-    log.info("Returning %d tools (union of all responding IDEs)", len(seen))
-    return list(seen.values())
+    # denyTools is applied here, at the exit, so that it covers every source of the list.
+    tools = [tool for tool in seen.values() if tool.name not in _DENY_TOOLS]
+    if len(tools) != len(seen):
+        log.info("Left out %d tool(s) named by denyTools", len(seen) - len(tools))
+    log.info("Returning %d tools (union of all responding IDEs)", len(tools))
+    return tools
+
+
+def _denied_tool_result(name: str) -> types.CallToolResult:
+    """The failure returned for a tool that ``denyTools`` keeps from the client."""
+    return types.CallToolResult(
+        content=[
+            types.TextContent(
+                type="text",
+                text=f"Tool {name} is excluded on this router (denyTools) and cannot "
+                "be called.",
+            )
+        ],
+        isError=True,
+    )
 
 
 def _to_call_tool_result(result: dict[str, Any]) -> types.CallToolResult:
@@ -853,6 +890,12 @@ async def handle_call_tool(
     arguments: dict[str, Any] | None,
 ) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
+    if name in _DENY_TOOLS:
+        # Refused before any routing, so that a denied tool neither reaches an IDE nor
+        # makes the router probe for one. The router's own probes bypass this function.
+        log.warning("Refusing to call %s: it is named in denyTools", name)
+        return _denied_tool_result(name)
+
     args = dict(arguments or {})
 
     # Resolve projectPath: arg → setting → CWD; always re-inject normalised absolute path

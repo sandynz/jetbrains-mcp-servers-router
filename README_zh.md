@@ -90,6 +90,7 @@ tool_timeout_sec = 600
 | `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
+| `JBMCP_DENY_TOOLS` | `denyTools` | 无 | 路由器不对客户端开放的工具名，逗号分隔；见[工具排除](#工具排除) |
 
 ## 配置文件
 
@@ -108,6 +109,22 @@ tool_timeout_sec = 600
 - **类型**：文件是 JSON，每个值都必须使用与上面示例相同的 JSON 类型，而不是环境变量里的文本写法。`"portStart": "64342"` 会被拒绝；可以禁用的设置，在配置文件里写 `null`，对应环境变量里的 `none`（如 `"readTimeout": null`）。
 - **写错只告警、不中断**：未知键或无效值会记录一条 warning，该设置回落到默认值；整个文件不是合法的 JSON 对象时，文件被忽略。这些 warning 在启动时输出一次，写入 stderr 和日志文件。无效的**环境变量**仍会和以前一样让路由器启动失败。
 - **路径**按原样使用，不展开 `~`，与环境变量的行为一致。
+
+## 工具排除
+
+有些 JetBrains 工具最好别交到 agent 手里，比如 `execute_tool` 会在 IDE 里执行终端命令和运行配置。`denyTools` 在路由器这一侧把指定工具去掉，经路由器接入的任何 agent 都用不了它们：
+
+```json
+{
+  "denyTools": ["execute_tool"]
+}
+```
+
+被排除的工具对客户端来说两个方向都不存在：工具列表里没有它，硬要调用会得到一个报错（`isError: true`），说明它已被排除。拒绝发生在任何路由之前，所以这种调用既到不了 IDE，也不会让路由器去找 IDE。
+
+这份列表只作用于客户端看得到、调得到的东西。路由器自己发给 IDE 的请求不受影响——它靠 `get_repositories` 判断哪个 IDE 打开了项目——所以即使把 `get_repositories` 列进去，路由也照常工作。
+
+不配置就不排除任何工具；用环境变量时工具名以逗号分隔（`JBMCP_DENY_TOOLS=execute_tool,another_tool`）。
 
 ## Router Timeout
 
