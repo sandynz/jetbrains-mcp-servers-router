@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -142,6 +143,271 @@ def t3_cache():
         finally:
             router._CACHE_PATH = old
             reset()
+
+
+# Cache-test helpers. Each coding-agent session runs its own router process, so the
+# cache file is shared; these exercise that without needing several sessions.
+def read_cache(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@contextmanager
+def cache_file_at(path, routes=None):
+    """Point the router's cache file at ``path``, holding ``routes`` if given."""
+    old = router._CACHE_PATH
+    router._CACHE_PATH = Path(path)
+    reset()
+    if routes is not None:
+        router._CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        router._CACHE_PATH.write_text(json.dumps(routes), encoding="utf-8")
+    try:
+        yield router._CACHE_PATH
+    finally:
+        router._CACHE_PATH = old
+        reset()
+
+
+# Runs in a child process: a second router that stores routes of its own.
+_CHILD_SCRIPT = """
+import pathlib, sys
+sys.path.insert(0, {dir!r})
+import router
+router._CACHE_PATH = pathlib.Path({cache!r})
+print("ready", flush=True)
+for i in range({count}):
+    router._store_route(
+        "/child-{child}/project-%d" % i, "http://127.0.0.1:{child}/stream"
+    )
+print("done", flush=True)
+"""
+
+
+def start_child(cache, child, count=1):
+    """Start another router process that will store ``count`` routes in ``cache``."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("JBMCP_")}
+    script = _CHILD_SCRIPT.format(
+        dir=str(Path(__file__).parent), cache=str(cache), child=child, count=count
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).parent,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+# ── T46: a route change is merged into the cache file, not written over it ────
+def t46_route_change_is_merged_into_the_file():
+    print("T46: a route change is merged into the cache file, not written over it")
+    norm = router._norm
+    with tempfile.TemporaryDirectory() as tmp:
+        theirs = {norm(_fake_path("theirs_a")): "http://127.0.0.1:1/stream",
+                  norm(_fake_path("theirs_b")): "http://127.0.0.1:2/stream"}
+        with cache_file_at(Path(tmp) / "cache.json", theirs):
+            # This process only knows about the route it is storing now.
+            mine = "http://127.0.0.1:3/stream"
+            router._store_route(norm(_fake_path("mine")), mine)
+            stored = read_cache(router._CACHE_PATH)
+            assert stored == theirs | {norm(_fake_path("mine")): mine}, stored
+            print(f"  {P} the two routes another process stored are still there")
+
+            router._store_route(norm(_fake_path("theirs_a")), None)
+            stored = read_cache(router._CACHE_PATH)
+            assert set(stored) == {norm(_fake_path("theirs_b")), norm(_fake_path("mine"))}, stored
+            print(f"  {P} forgetting one route removes that route alone\n")
+
+
+# ── T47: a route another process removed is not brought back ─────────────────
+def t47_removed_route_is_not_resurrected():
+    print("T47: a route another process removed is not brought back")
+    norm = router._norm
+    stale, kept = norm(_fake_path("closed_project")), norm(_fake_path("open_project"))
+    routes = {stale: "http://127.0.0.1:1/stream", kept: "http://127.0.0.1:2/stream"}
+    with tempfile.TemporaryDirectory() as tmp:
+        with cache_file_at(Path(tmp) / "cache.json", routes):
+            # This process loaded the cache while the project was still open ...
+            router._load_cache()
+            assert stale in router._route_cache
+            # ... then another process, which found the project closed, forgot the route.
+            router._CACHE_PATH.write_text(json.dumps({kept: routes[kept]}), encoding="utf-8")
+
+            # Storing a new route must not write this process's outdated copy back.
+            router._store_route(norm(_fake_path("new_project")), "http://127.0.0.1:3/stream")
+            stored = read_cache(router._CACHE_PATH)
+            assert stale not in stored, f"the removed route came back: {stored}"
+            assert set(stored) == {kept, norm(_fake_path("new_project"))}, stored
+            print(f"  {P} stale route stays removed after another route is stored")
+
+            # For contrast: writing the whole in-memory copy does bring it back.
+            router._save_cache()
+            assert stale in read_cache(router._CACHE_PATH), "the contrast needs this"
+            print(f"  {P} contrast: _save_cache() with the outdated in-memory copy does bring it back\n")
+
+
+# ── T48: concurrent router processes do not lose each other's routes ──────────
+def t48_processes_keep_each_others_routes():
+    print("T48: concurrent router processes do not lose each other's routes")
+    children, per_child = 8, 25
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "cache.json"
+        running = [start_child(cache, child, per_child) for child in range(children)]
+        try:
+            for child in running:
+                _, err = child.communicate(timeout=180)
+                assert child.returncode == 0, err[-500:]
+        finally:
+            for child in running:
+                if child.poll() is None:  # do not leave stragglers behind on failure
+                    child.kill()
+
+        stored = read_cache(cache)
+        expected = {
+            f"/child-{child}/project-{i}" for child in range(children) for i in range(per_child)
+        }
+        missing = expected - set(stored)
+        assert not missing, f"{len(missing)} of {len(expected)} routes lost, e.g. {sorted(missing)[:3]}"
+        leftovers = sorted(p.name for p in Path(tmp).iterdir())
+        assert leftovers == ["cache.json", "cache.json.lock"], leftovers
+        print(f"  {P} {children} processes x {per_child} routes: all {len(expected)} present")
+        print(f"  {P} the file is intact JSON and no temporary file is left behind\n")
+
+
+# ── T49: the cache file is replaced in one step, keeping its permissions ──────
+def t49_cache_file_is_replaced_in_one_step():
+    print("T49: the cache file is replaced in one step, keeping its permissions")
+    with tempfile.TemporaryDirectory() as tmp:
+        first = {"/p/old": "http://127.0.0.1:1/stream"}
+        with cache_file_at(Path(tmp) / "cache.json", first) as cache:
+            cache.chmod(0o644)
+            seen = {}
+            real_replace = os.replace
+
+            def spying_replace(src, dst):
+                seen["old_still_there"] = read_cache(cache)
+                seen["new_is_complete"] = read_cache(src)
+                seen["beside_cache"] = Path(src).parent == cache.parent
+                return real_replace(src, dst)
+
+            with patch.object(router.os, "replace", side_effect=spying_replace):
+                router._store_route("/p/new", "http://127.0.0.1:2/stream")
+            assert seen["old_still_there"] == first, seen
+            assert seen["new_is_complete"] == first | {"/p/new": "http://127.0.0.1:2/stream"}, seen
+            assert seen["beside_cache"], "the temporary file must sit next to the cache, to replace it"
+            if os.name != "nt":  # POSIX permissions
+                assert cache.stat().st_mode & 0o777 == 0o644, oct(cache.stat().st_mode)
+            print(f"  {P} the old file stays readable until the complete new one takes its place")
+            print(f"  {P} the file keeps the permissions it had\n")
+
+
+# ── T50: a damaged cache file is started afresh ───────────────────────────────
+def t50_damaged_cache_file_is_started_afresh():
+    print("T50: a damaged cache file is started afresh")
+    with tempfile.TemporaryDirectory() as tmp:
+        for damaged in ("{not json", "[1, 2, 3]"):
+            with cache_file_at(Path(tmp) / "cache.json"):
+                router._CACHE_PATH.write_text(damaged, encoding="utf-8")
+                router._load_cache()
+                assert router._route_cache == {}, router._route_cache
+                router._store_route("/p/one", "http://127.0.0.1:1/stream")
+                assert read_cache(router._CACHE_PATH) == {"/p/one": "http://127.0.0.1:1/stream"}
+                print(f"  {P} {damaged!r}: read as empty, then replaced with valid JSON")
+        print()
+
+
+# ── T51: a cache write failure is logged, not raised ──────────────────────────
+def t51_cache_write_failure_is_logged_not_raised():
+    print("T51: a cache write failure is logged, not raised")
+    with tempfile.TemporaryDirectory() as tmp:
+        blocker = Path(tmp) / "not-a-directory"
+        blocker.write_text("", encoding="utf-8")
+        with cache_file_at(blocker / "cache.json"), patch.object(router.log, "error") as error:
+            router._store_route("/p/one", "http://127.0.0.1:1/stream")  # its directory cannot exist
+            router._save_cache()
+            # The in-memory route survives, so routing still works without the file.
+            assert router._route_cache == {"/p/one": "http://127.0.0.1:1/stream"}
+        assert [str(call.args[0]) for call in error.call_args_list] == ["Cache save failed: %s"] * 2
+        print(f"  {P} routing goes on with the route in memory; the failure is logged\n")
+
+
+# ── T52: the cache lock makes another process wait ────────────────────────────
+async def t52_lock_makes_another_process_wait():
+    print("T52: the cache lock makes another process wait")
+    with tempfile.TemporaryDirectory() as tmp:
+        with cache_file_at(Path(tmp) / "cache.json"):
+            child = start_child(router._CACHE_PATH, child=7)
+            try:
+                # Hold the lock ourselves while the other router asks for it.
+                with router._exclusive_lock(router._lock_path()):
+                    assert child.stdout.readline().strip() == "ready", "child did not start"
+                    time.sleep(0.5)
+                    assert child.poll() is None, "the child wrote without waiting for the lock"
+                    assert not router._CACHE_PATH.exists(), "the cache was written under the lock"
+                out, err = child.communicate(timeout=120)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+            assert child.returncode == 0, err[-500:]
+            assert out.split()[-1] == "done", out
+            assert read_cache(router._CACHE_PATH) == {"/child-7/project-0": "http://127.0.0.1:7/stream"}
+            print(f"  {P} the other router waited, then stored its route once the lock was released")
+
+    # The wait for the lock happens away from the event loop, so the router keeps
+    # serving its other work while another process holds the lock.
+    held = threading.Event()
+
+    def hold_the_lock():
+        with router._exclusive_lock(router._lock_path()):
+            held.set()
+            time.sleep(0.5)
+
+    url = "http://127.0.0.1:9948/stream"
+    old_start = router._PORT_START
+    old_count = router._PORT_COUNT
+    router._PORT_START = 9948
+    router._PORT_COUNT = 1
+    router._session_ids[url] = "s1"
+
+    async def match(target_url, **kw):
+        return make_json_resp({"isError": False}, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = match
+    router._http = mock
+    gaps = []  # time between two turns of a task that only sleeps
+
+    async def heartbeat():
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with cache_file_at(Path(tmp) / "cache.json"):
+            holder = threading.Thread(target=hold_the_lock)
+            holder.start()
+            beat = asyncio.ensure_future(heartbeat())
+            try:
+                await asyncio.to_thread(held.wait, 10)
+                started = time.monotonic()
+                assert await router._route(_fake_path("project_a")) == url
+                waited = time.monotonic() - started
+                stored = read_cache(router._CACHE_PATH)
+            finally:
+                beat.cancel()
+                holder.join(timeout=10)
+                router._PORT_START = old_start
+                router._PORT_COUNT = old_count
+    assert waited > 0.3, f"storing the route should have waited for the lock, took {waited:.2f}s"
+    assert stored == {router._norm(_fake_path("project_a")): url}, stored
+    assert len(gaps) > 20, f"the heartbeat barely ran: {len(gaps)} beats in {waited:.2f}s"
+    assert max(gaps) < waited / 2, (
+        f"the event loop stood still for {max(gaps):.2f}s while the lock was held"
+    )
+    print(f"  {P} the event loop kept running ({len(gaps)} beats) while the lock was held\n")
 
 
 # ── T13: log file parent directory is created ────────────────────────────────
@@ -2190,6 +2456,13 @@ async def run():
     t1_extract_sse()
     t2_norm()
     t3_cache()
+    t46_route_change_is_merged_into_the_file()
+    t47_removed_route_is_not_resurrected()
+    t48_processes_keep_each_others_routes()
+    t49_cache_file_is_replaced_in_one_step()
+    t50_damaged_cache_file_is_started_afresh()
+    t51_cache_write_failure_is_logged_not_raised()
+    await t52_lock_makes_another_process_wait()
     t13_log_file_parent_created()
     t32_no_config_file_is_environment_only()
     t33_config_file_and_env_priority()
@@ -2238,7 +2511,7 @@ async def run():
     await t56_probes_survive_denying_the_probe_tool()
     await t57_sdk_handler_refuses_denied_tool()
     print("=" * 55)
-    print("All 50 tests PASSED \u2705")
+    print("All 57 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())

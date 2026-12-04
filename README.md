@@ -196,6 +196,8 @@ A port that answers `401` is an IDE's restricted endpoint (it needs an auth toke
 
 The route cache lives at `~/.jetbrains-mcp-router/cache.json` (override with `JBMCP_CACHE`). It maps normalized project paths to IDE URLs. Each cached entry is validated on use — stale entries are replaced automatically.
 
+Several coding agents can run the router at the same time, one process each, and all of them share that file. A process therefore never overwrites the file with its own view of the routes. Instead it takes a lock (the sibling `cache.json.lock` file), applies just the route it learned or forgot to whatever the file holds at that moment, and swaps the result in atomically: the new content is written to a temporary file next to the cache, which then replaces it. Routes another process stored stay, and a route another process dropped is not brought back by a process that still remembers it. A damaged cache file is treated as empty and rewritten on the next change. Waiting for the lock does not hold up the router's other requests.
+
 ## License
 
 [Apache License 2.0](LICENSE)
