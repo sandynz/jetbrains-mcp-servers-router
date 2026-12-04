@@ -92,6 +92,8 @@ tool_timeout_sec = 600
 | `JBMCP_DEBUG` | `debug` | `false` | Set to `1` to enable debug logging |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | Log file path (logs go to stderr **and** the file); set to an empty string to disable file logging |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | Config file path |
+| `JBMCP_AUTO_DISCOVER_PORTS` | `autoDiscoverPorts` | `false` | Read the ports to probe from the installed IDEs' configuration instead of scanning the port range; see [Port Auto-Discovery](#port-auto-discovery) |
+| `JBMCP_JETBRAINS_CONFIG_DIR` | `jetbrainsConfigDir` | — | Directory that holds the IDEs' configuration, for port auto-discovery (default: the platform's standard JetBrains directory) |
 | `JBMCP_DENY_TOOLS` | `denyTools` | none | Tool names the router keeps from the client, comma-separated; see [Excluded Tools](#excluded-tools) |
 
 ## Config File
@@ -111,6 +113,29 @@ The same settings can be given in a JSON file, so they live with the router inst
 - **Types**: the file is JSON, so each value must have the JSON type of the example above, not the text form used in an environment variable. `"portStart": "64342"` is rejected, and a setting that can be disabled takes `null` in the file where the environment variable takes `none` (`"readTimeout": null`).
 - **Mistakes are reported, not fatal**: an unknown key or an invalid value is logged as a warning and that setting falls back to its default; a file that is not a valid JSON object is ignored altogether. The warnings are written once at startup, to stderr and to the log file. An invalid *environment variable* still stops the router, as before.
 - **Paths** are used as given: `~` is not expanded, same as with the environment variables.
+
+## Port Auto-Discovery
+
+Off by default. When it is on, the router works out which ports to probe from the IDEs that are installed, instead of scanning `portStart` onwards for `portCount` ports.
+
+`JBMCP_AUTO_DISCOVER_PORTS` switches it on when set to `1`, `true`, `yes` or `on`, and off when set to `0`, `false`, `no` or `off`. Like every other setting it wins over the config file, so it also turns auto-discovery off where the file has it on.
+
+The default range of ten ports cannot reach every IDE. Each JetBrains product starts its built-in MCP server on a port of its own — 64342 for IntelliJ IDEA, then 20 per product: CLion 64362, DataGrip 64402, GoLand 64422, PhpStorm 64442, PyCharm 64462, Rider 64482, RubyMine 64502, RustRover 64522, WebStorm 64542. Only the first few of those lie in 64342–64351.
+
+```json
+{
+  "autoDiscoverPorts": true
+}
+```
+
+With it switched on, every time the router needs the ports (for a tool call it has to route, and for the tool list) it looks at the JetBrains configuration directory and takes:
+
+- the default port of every installed IDE, **unless** the IDE's newest configuration version has its MCP server switched off explicitly (`enableMcpServer="false"` in `options/mcpServer.xml`);
+- every port recorded in any of that IDE's versions, since an IDE that finds its default port taken moves to another one and records it there.
+
+Reading the directory again each time is what lets the router follow an IDE to a new port without being restarted. A `portStart` or `portCount` that you set yourself (in the environment or in the config file) means you want exactly that range, so it is kept and auto-discovery is left out. A value in the file that is rejected (see [Config File](#config-file)) does not count: the default range is in force then, and auto-discovery stays on.
+
+The configuration directory is the one JetBrains uses on the platform: `~/Library/Application Support/JetBrains` on macOS, `$XDG_CONFIG_HOME/JetBrains` (usually `~/.config/JetBrains`) on Linux, and `%APPDATA%\JetBrains` on Windows. Only macOS has been verified; use `jetbrainsConfigDir` if yours lives elsewhere.
 
 ## Excluded Tools
 

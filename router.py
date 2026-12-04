@@ -40,6 +40,10 @@ JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.lo
                          set to empty string to disable file logging
 JBMCP_CONFIG           Config file path    (default: ~/.jetbrains-mcp-router/config.json)
 JBMCP_DENY_TOOLS       Tool names to keep from the client, comma-separated (default: none)
+JBMCP_AUTO_DISCOVER_PORTS  1/true/yes/on: read the ports to probe from the installed IDEs'
+                            configuration instead of scanning the port range (default: off)
+JBMCP_JETBRAINS_CONFIG_DIR  Directory that holds the IDEs' configuration, for port
+                            auto-discovery (default: the platform's JetBrains directory)
 
 Config file
 -----------
@@ -55,8 +59,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
@@ -180,6 +186,19 @@ def _tool_names_from_text(raw: str, name: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+_TRUE_KEYWORDS = {"1", "true", "yes", "on"}
+_FALSE_KEYWORDS = {"0", "false", "no", "off"}
+
+
+def _bool_from_text(raw: str, name: str) -> bool:
+    keyword = raw.strip().lower()
+    if keyword in _TRUE_KEYWORDS:
+        return True
+    if keyword in _FALSE_KEYWORDS:
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
 # How to read each validator's value from an environment variable. A validator that is
 # not listed takes the text as it is.
 _TEXT_PARSERS: dict[Callable[[Any, str], Any], Callable[[str, str], Any]] = {
@@ -188,6 +207,7 @@ _TEXT_PARSERS: dict[Callable[[Any, str], Any], Callable[[str, str], Any]] = {
     _to_positive_float: _float_from_text,
     _to_optional_float: _optional_float_from_text,
     _to_timeout_grace: _optional_float_from_text,
+    _to_bool: _bool_from_text,
     _to_tool_names: _tool_names_from_text,
 }
 
@@ -240,12 +260,18 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
     global _CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS, _WRITE_TIMEOUT_SECONDS
     global _POOL_TIMEOUT_SECONDS, _TIMEOUT_GRACE_SECONDS, _LOG_FILE, _DENY_TOOLS
     global _PROBE_TIMEOUT_SECONDS, _PROBE_BUDGET_SECONDS
+    global _AUTO_DISCOVER_PORTS, _JETBRAINS_CONFIG_DIR, _PORT_RANGE_EXPLICIT
+
+    looked_up: set[str] = set()
+    rejected: set[str] = set()  # config keys whose file value was not usable
 
     def take(env, key, default, convert=_to_str, **flags):
         looked_up.add(key)
-        return _setting(env, key, default, convert, file_settings, problems, **flags)
-
-    looked_up: set[str] = set()
+        before = len(problems)
+        value = _setting(env, key, default, convert, file_settings, problems, **flags)
+        if len(problems) > before:
+            rejected.add(key)
+        return value
 
     # Ports and host: here an empty environment variable is a value, as it always was.
     _PORT_START = take(
@@ -253,6 +279,14 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
     )
     _PORT_COUNT = take(
         "JBMCP_PORT_COUNT", "portCount", 10, _to_positive_int, empty_means_unset=False
+    )
+    # Whether the port range was configured rather than defaulted; an explicit range
+    # means the user wants exactly those ports, so auto-discovery steps aside. A value
+    # the file got wrong does not count: it was rejected, and the default is in force.
+    _PORT_RANGE_EXPLICIT = bool(
+        os.environ.get("JBMCP_PORT_START")
+        or os.environ.get("JBMCP_PORT_COUNT")
+        or {"portStart", "portCount"} & (file_settings.keys() - rejected)
     )
     _HOST = take("JBMCP_HOST", "host", "127.0.0.1", empty_means_unset=False)
     _CACHE_PATH = take(
@@ -297,6 +331,13 @@ def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[s
         empty_means_unset=False,
     )
     _DEBUG = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
+
+    # Port auto-discovery, see _candidate_ports(). Unlike JBMCP_DEBUG it is a real
+    # switch: 0, false, no and off turn it off, also where the file has it on.
+    _AUTO_DISCOVER_PORTS = take(
+        "JBMCP_AUTO_DISCOVER_PORTS", "autoDiscoverPorts", False, _to_bool
+    )
+    _JETBRAINS_CONFIG_DIR = take("JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "")
 
     # Tools kept from the client; nothing is kept back unless this is set.
     _DENY_TOOLS = take("JBMCP_DENY_TOOLS", "denyTools", [], _to_tool_names)
@@ -348,6 +389,141 @@ _apply_settings({}, [])
 
 _PROBE_RETRY_SECONDS = 1.0  # pause between retries of an inconclusive probe
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429})  # besides 5xx
+
+
+# ── Port auto-discovery ───────────────────────────────────────────────────────
+
+_MCP_BASE_PORT = 64342  # BASE_MCP_PORT in the IDE's McpServerSettings
+_MCP_PORT_STEP = 20  # PORT_STEP there
+# Start of the configuration directory name of each IDE, and the multiple of the port
+# step its built-in MCP server uses by default. Mirrors getPortOffset() there.
+_IDE_PORT_STEPS = {
+    "IntelliJIdea": 0,
+    "CLion": 1,
+    "DataGrip": 3,
+    "GoLand": 4,
+    "PhpStorm": 5,
+    "PyCharm": 6,
+    "Rider": 7,
+    "RubyMine": 8,
+    "RustRover": 9,
+    "WebStorm": 10,
+}
+# "<IDE><version>", for example IntelliJIdea2026.3. A suffix such as "-backup" or a
+# product the router has no port for means the directory is not one to go by.
+_IDE_CONFIG_DIR = re.compile(r"^(?P<product>[A-Za-z]+)(?P<version>\d{4}\.\d+(?:\.\d+)*)$")
+
+
+def _default_jetbrains_config_dir() -> Path:
+    """The directory the IDEs keep their per-version configuration in on this platform."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / "JetBrains"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "JetBrains"
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / "JetBrains"
+
+
+def _ide_config_dirs(root: Path) -> dict[str, list[tuple[tuple[int, ...], Path]]]:
+    """Group the IDE configuration directories under ``root``: IDE → [(version, path)].
+
+    Only directories named after a known IDE followed by a version are returned, which
+    leaves out unrelated entries such as Toolbox or Fleet, and suffixed old copies.
+    Each IDE's list is sorted by version, newest last.
+    """
+    found: dict[str, list[tuple[tuple[int, ...], Path]]] = {}
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        match = _IDE_CONFIG_DIR.match(entry.name)
+        if not entry.is_dir() or match is None or match["product"] not in _IDE_PORT_STEPS:
+            continue
+        version = tuple(int(part) for part in match["version"].split("."))
+        found.setdefault(match["product"], []).append((version, entry))
+    for installed in found.values():
+        installed.sort()
+    return found
+
+
+def _read_mcp_server_options(config_dir: Path) -> dict[str, str] | None:
+    """The options of the ``McpServerSettings`` component in an IDE's ``mcpServer.xml``.
+
+    ``None`` when there is no file or no such component: a file that only holds other
+    components, such as the legacy plugin's settings, says nothing about this server.
+    """
+    try:
+        root = ET.parse(config_dir / "options" / "mcpServer.xml").getroot()
+    except (OSError, ET.ParseError):
+        return None
+    for component in root.iter("component"):
+        if component.get("name") == "McpServerSettings":
+            return {opt.get("name"): opt.get("value") for opt in component.iter("option")}
+    return None
+
+
+def _port_number(raw: str | None) -> int | None:
+    if raw is not None and raw.isdigit() and 0 < int(raw) < 65536:
+        return int(raw)
+    return None
+
+
+def _discover_ports() -> list[int]:
+    """The ports the installed IDEs' MCP servers may listen on, in ascending order.
+
+    For each IDE, the newest configuration version decides whether its server has been
+    switched off explicitly, in which case the IDE contributes nothing. Otherwise the
+    IDE's default port is taken, together with the port recorded in the settings of any
+    of its versions: an IDE that finds its default port taken moves to another one and
+    writes the new port there.
+    """
+    root = Path(_JETBRAINS_CONFIG_DIR or _default_jetbrains_config_dir())
+    dirs = _ide_config_dirs(root)
+    ports: set[int] = set()
+    for product, steps in _IDE_PORT_STEPS.items():
+        installed = dirs.get(product)
+        if not installed:
+            continue
+        newest = _read_mcp_server_options(installed[-1][1])
+        if newest is not None and newest.get("enableMcpServer") == "false":
+            continue
+        ports.add(_MCP_BASE_PORT + _MCP_PORT_STEP * steps)
+        for index, (_, config_dir) in enumerate(installed):
+            if index == len(installed) - 1:
+                options = newest
+            else:
+                options = _read_mcp_server_options(config_dir)
+            port = _port_number(options.get("mcpServerPort") if options else None)
+            if port is not None:
+                ports.add(port)
+    return sorted(ports)
+
+
+def _candidate_ports() -> list[int]:
+    """The ports to probe, in ascending order.
+
+    By default ``portStart`` and the ``portCount - 1`` ports after it. With
+    ``autoDiscoverPorts`` switched on, the ports come from the installed IDEs'
+    configuration instead, and are read afresh on every call, so that an IDE which has
+    moved to another port is found without restarting the router. A port range that was
+    configured explicitly is honoured as it is and switches auto-discovery off.
+    """
+    if _AUTO_DISCOVER_PORTS and not _PORT_RANGE_EXPLICIT:
+        return _discover_ports()
+    return list(range(_PORT_START, _PORT_START + _PORT_COUNT))
+
+
+def _scanned_ports_description(ports: list[int] | None = None) -> str:
+    """Say which ports were probed, for "no IDE found" errors."""
+    if ports is None:
+        ports = _candidate_ports()
+    if ports:
+        listed = ", ".join(str(port) for port in ports)
+        return f"Scanned {len(ports)} port(s): {listed}."
+    root = _JETBRAINS_CONFIG_DIR or _default_jetbrains_config_dir()
+    return f"No port was scanned: port auto-discovery found no IDE under {root}."
 
 
 def _stream_url(port: int) -> str:
@@ -1021,10 +1197,7 @@ async def _discover_ide(project_path: str) -> str | None:
             matched.set()
         return port, url, state
 
-    tasks = [
-        asyncio.ensure_future(probe(p))
-        for p in range(_PORT_START, _PORT_START + _PORT_COUNT)
-    ]
+    tasks = [asyncio.ensure_future(probe(p)) for p in _candidate_ports()]
     states: dict[int, tuple[str, ProbeResult]] = {}
     pending: set[asyncio.Future] = set(tasks)
     try:
@@ -1090,7 +1263,7 @@ async def _route(project_path: str) -> str:
     if url is None:
         raise RuntimeError(
             f"No JetBrains IDE found for project: {normalized}\n"
-            f"Scanned {_PORT_COUNT} port(s) starting at {_PORT_START}. "
+            f"{_scanned_ports_description()} "
             "Is the IDE running with its built-in MCP server enabled?"
         )
     _route_cache[normalized] = url
@@ -1138,8 +1311,9 @@ async def handle_list_tools() -> list[types.Tool]:
             log.warning("tools/list at port %d failed unexpectedly: %s", port, exc)
             return []
 
+    ports = _candidate_ports()
     all_results = await asyncio.gather(
-        *(_fetch_from(p) for p in range(_PORT_START, _PORT_START + _PORT_COUNT)),
+        *(_fetch_from(p) for p in ports),
         return_exceptions=False,
     )
     for tools in all_results:
@@ -1151,7 +1325,7 @@ async def handle_list_tools() -> list[types.Tool]:
 
     if not seen:
         raise RuntimeError(
-            f"No JetBrains IDE found in ports {_PORT_START}–{_PORT_START + _PORT_COUNT - 1}. "
+            f"No JetBrains IDE found. {_scanned_ports_description(ports)} "
             "Start an IDE with MCP server enabled."
         )
     # denyTools is applied here, at the exit, so that it covers every source of the list.

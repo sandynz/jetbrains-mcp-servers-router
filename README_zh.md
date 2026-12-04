@@ -92,6 +92,8 @@ tool_timeout_sec = 600
 | `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
+| `JBMCP_AUTO_DISCOVER_PORTS` | `autoDiscoverPorts` | `false` | 从已安装 IDE 的配置中读取要探测的端口，而不是扫描端口范围；见[端口自动发现](#端口自动发现) |
+| `JBMCP_JETBRAINS_CONFIG_DIR` | `jetbrainsConfigDir` | — | IDE 配置所在目录，供端口自动发现使用（默认：当前平台的标准 JetBrains 目录） |
 | `JBMCP_DENY_TOOLS` | `denyTools` | 无 | 路由器不对客户端开放的工具名，逗号分隔；见[工具排除](#工具排除) |
 
 ## 配置文件
@@ -111,6 +113,29 @@ tool_timeout_sec = 600
 - **类型**：文件是 JSON，每个值都必须使用与上面示例相同的 JSON 类型，而不是环境变量里的文本写法。`"portStart": "64342"` 会被拒绝；可以禁用的设置，在配置文件里写 `null`，对应环境变量里的 `none`（如 `"readTimeout": null`）。
 - **写错只告警、不中断**：未知键或无效值会记录一条 warning，该设置回落到默认值；整个文件不是合法的 JSON 对象时，文件被忽略。这些 warning 在启动时输出一次，写入 stderr 和日志文件。无效的**环境变量**仍会和以前一样让路由器启动失败。
 - **路径**按原样使用，不展开 `~`，与环境变量的行为一致。
+
+## 端口自动发现
+
+默认关闭。开启后，路由器根据本机安装了哪些 IDE 来确定要探测的端口，而不是从 `portStart` 起连续扫描 `portCount` 个。
+
+`JBMCP_AUTO_DISCOVER_PORTS` 设为 `1`、`true`、`yes` 或 `on` 时开启，设为 `0`、`false`、`no` 或 `off` 时关闭。与其他设置一样，环境变量优先于配置文件，所以配置文件里开着时，也可以用它关闭。
+
+默认的 10 个连续端口覆盖不到所有 IDE。JetBrains 各产品的内置 MCP Server 各用一个端口：IntelliJ IDEA 是 64342，之后每个产品递增 20，即 CLion 64362、DataGrip 64402、GoLand 64422、PhpStorm 64442、PyCharm 64462、Rider 64482、RubyMine 64502、RustRover 64522、WebStorm 64542。其中只有前几个落在 64342–64351 之内。
+
+```json
+{
+  "autoDiscoverPorts": true
+}
+```
+
+开启后，路由器每次需要端口时（为工具调用路由、获取工具列表），都会查看 JetBrains 配置目录并取：
+
+- 每个已安装 IDE 的默认端口，**除非**该 IDE 最新版本号的配置目录明确关闭了 MCP Server（`options/mcpServer.xml` 里有 `enableMcpServer="false"`）；
+- 该 IDE 任一版本的设置里记录过的端口，因为 IDE 发现默认端口被占用时会改用别的端口，并把新端口记录下来。
+
+每次重新读取目录，路由器才能在不重启的情况下跟上 IDE 的端口变化。如果你自己设置了 `portStart` 或 `portCount`（环境变量或配置文件），说明你就是要这个范围，路由器会保留它并不再做自动发现。配置文件里被拒绝的值（见[配置文件](#配置文件)）不算数：此时生效的是默认范围，自动发现保持开启。
+
+配置目录就是 JetBrains 在各平台使用的那个：macOS 上是 `~/Library/Application Support/JetBrains`，Linux 上是 `$XDG_CONFIG_HOME/JetBrains`（通常是 `~/.config/JetBrains`），Windows 上是 `%APPDATA%\JetBrains`。目前只在 macOS 上验证过；如果你的目录不在那里，用 `jetbrainsConfigDir` 指定。
 
 ## 工具排除
 

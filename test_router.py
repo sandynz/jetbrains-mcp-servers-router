@@ -183,6 +183,8 @@ NO_ENV = {  # unset every JBMCP_* variable, so defaults really are defaults
     "JBMCP_PROBE_BUDGET": None,
     "JBMCP_DEBUG": None,
     "JBMCP_LOG_FILE": None,
+    "JBMCP_AUTO_DISCOVER_PORTS": None,
+    "JBMCP_JETBRAINS_CONFIG_DIR": None,
     "JBMCP_DENY_TOOLS": None,
 }
 
@@ -242,6 +244,10 @@ def t32_no_config_file_is_environment_only():
         "_PROBE_TIMEOUT_SECONDS": 10.0,
         "_PROBE_BUDGET_SECONDS": 60.0,
         "_DEBUG": False,
+        "_AUTO_DISCOVER_PORTS": False,
+        "_JETBRAINS_CONFIG_DIR": "",
+        "_PORT_RANGE_EXPLICIT": False,
+        "_DENY_TOOLS": frozenset(),
     }
     with settings_from(_NO_CONFIG, **NO_ENV) as problems:
         assert problems == [], problems
@@ -280,11 +286,15 @@ def t33_config_file_and_env_priority():
             "probeBudget": 5,
             "logFile": str(log_file),
             "debug": True,
+            "autoDiscoverPorts": True,
+            "jetbrainsConfigDir": _fake_path("jetbrains-config"),
+            "denyTools": ["execute_tool", "run_configuration"],
         })
         with settings_from(config, **NO_ENV) as problems:
             assert problems == [], problems
             assert router._PORT_START == 64000, router._PORT_START
             assert router._PORT_COUNT == 2, router._PORT_COUNT
+            assert router._PORT_RANGE_EXPLICIT is True, "portStart/portCount are configured"
             assert router._HOST == "localhost", router._HOST
             assert router._CACHE_PATH == Path(tmp) / "routes.json", router._CACHE_PATH
             assert router._DEFAULT_PROJECT == _fake_path("from_config")
@@ -297,7 +307,10 @@ def t33_config_file_and_env_priority():
             assert router._PROBE_BUDGET_SECONDS == 5.0, router._PROBE_BUDGET_SECONDS
             assert router._LOG_FILE == str(log_file)
             assert router._DEBUG is True
-            print(f"  {P} all 14 config keys applied")
+            assert router._AUTO_DISCOVER_PORTS is True
+            assert router._JETBRAINS_CONFIG_DIR == _fake_path("jetbrains-config")
+            assert router._DENY_TOOLS == frozenset({"execute_tool", "run_configuration"})
+            print(f"  {P} all 17 config keys applied")
 
         env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "30"}
         with settings_from(config, **(NO_ENV | env)):
@@ -424,6 +437,7 @@ def t36_bad_environment_variable_still_raises():
         ("JBMCP_PORT_COUNT", "0"),
         ("JBMCP_PORT_COUNT", "-1"),
         ("JBMCP_READ_TIMEOUT", "xyz"),
+        ("JBMCP_AUTO_DISCOVER_PORTS", "maybe"),
         ("JBMCP_CONNECT_TIMEOUT", "0"),
     ):
         env = dict(NO_ENV)
@@ -495,6 +509,262 @@ def t38_main_reports_config_problems():
         assert len(reported) == 1 and "'portStart'" in reported[0], reported
         print(f"  {P} logging started with the file's logFile; its problem was logged")
         print(f"  {P} reported once, after logging was ready\n")
+
+
+# Port auto-discovery helpers: a fake JetBrains configuration directory.
+def ide_config(root, name, **options):
+    """Create <root>/<name>/options/mcpServer.xml whose McpServerSettings holds ``options``."""
+    options_dir = Path(root) / name / "options"
+    options_dir.mkdir(parents=True)
+    lines = "".join(
+        f'    <option name="{key}" value="{value}" />\n' for key, value in options.items()
+    )
+    (options_dir / "mcpServer.xml").write_text(
+        "<application>\n"
+        '  <component name="McpServerSettings">\n' + lines
+        + "  </component>\n</application>\n",
+        encoding="utf-8",
+    )
+    return options_dir.parent
+
+
+def settings_with_discovery(root, **env):
+    """Settings from a file that switches auto-discovery on for the fake ``root``."""
+    config = write_config(
+        Path(root) / "config.json",
+        {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root)},
+    )
+    return settings_from(config, **(NO_ENV | env))
+
+
+# ── T39: ports are discovered from the installed IDEs' configuration ─────────
+def t39_discover_ports_from_ide_configs():
+    print("T39: ports are discovered from the installed IDEs' configuration")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ide_config(root, "IntelliJIdea2026.3", enableMcpServer="true")
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")
+        ide_config(root, "WebStorm2026.3", enableMcpServer="true")
+        ide_config(root, "DataGrip2026.3", consent="GRANTED")  # nothing switched off
+        (root / "CLion2026.3").mkdir()  # an IDE directory without a settings file
+        ide_config(root, "PhpStorm2026.3")
+        # Entries that must not count, whatever they contain.
+        for name in ("Toolbox", "Fleet", "Datagrip", "Idea"):
+            (root / name).mkdir()
+        ide_config(root, "IntelliJIdea2021.2-backup", enableMcpServer="false")
+        ide_config(root, "Aqua2026.3", enableMcpServer="true")  # no port known for it
+        (root / "GoLand2026.3.txt").write_text("not a directory", encoding="utf-8")
+
+        expected = [64342, 64362, 64402, 64422, 64442, 64542]
+        with settings_with_discovery(root) as problems:
+            assert problems == [], problems
+            assert router._discover_ports() == expected, router._discover_ports()
+            assert router._candidate_ports() == expected, router._candidate_ports()
+        print(f"  {P} IDEA, CLion, DataGrip, GoLand, PhpStorm and WebStorm ports, ascending")
+        print(f"  {P} Toolbox, Fleet, suffixed copies, unknown IDEs and files are left out\n")
+
+
+# ── T40: the newest version alone decides whether an IDE is switched off ─────
+def t40_newest_version_decides_switched_off():
+    print("T40: the newest version alone decides whether an IDE is switched off")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ide_config(root, "GoLand2025.1", enableMcpServer="true")
+        ide_config(root, "GoLand2026.3", enableMcpServer="false")  # off in the newest
+        ide_config(root, "CLion2025.1", enableMcpServer="false")  # off only in an old one
+        ide_config(root, "CLion2026.3", consent="GRANTED")
+        # A file that only holds the legacy plugin's component says nothing about this server.
+        legacy = root / "WebStorm2026.3" / "options"
+        legacy.mkdir(parents=True)
+        (legacy / "mcpServer.xml").write_text(
+            "<application>\n"
+            '  <component name="MyPluginSettings">\n'
+            '    <option name="enableMcpServer" value="false" />\n'
+            "  </component>\n"
+            "</application>\n",
+            encoding="utf-8",
+        )
+        with settings_with_discovery(root):
+            ports = router._discover_ports()
+        assert ports == [64362, 64542], ports
+        print(f"  {P} GoLand dropped: switched off in 2026.3, even though 2025.1 has it on")
+        print(f"  {P} CLion kept: switched off only in the old 2025.1")
+        print(f"  {P} WebStorm kept: enableMcpServer under another component is not its setting\n")
+
+
+# ── T41: ports recorded in any version's settings are included ───────────────
+def t41_recorded_ports_are_included():
+    print("T41: ports recorded in any version's settings are included")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ide_config(root, "WebStorm2025.1", enableMcpServer="true")
+        ide_config(root, "WebStorm2026.3", enableMcpServer="true", mcpServerPort="64543")
+        ide_config(root, "IntelliJIdea2025.1", enableMcpServer="false", mcpServerPort="64399")
+        ide_config(root, "IntelliJIdea2026.3", enableMcpServer="true")
+        ide_config(root, "CLion2026.3", mcpServerPort="not-a-port")
+        ide_config(root, "Rider2026.3", mcpServerPort="70000")
+        ide_config(root, "RubyMine2026.3", mcpServerPort="0")
+        with settings_with_discovery(root):
+            ports = router._discover_ports()
+        assert ports == [64342, 64362, 64399, 64482, 64502, 64542, 64543], ports
+        print(f"  {P} WebStorm 64543 (moved off its default) and IDEA's old 64399 are in")
+        print(f"  {P} 'not-a-port', 70000 and 0 are ignored; every default port is still there\n")
+
+
+# ── T42: configuration versions are compared as numbers ──────────────────────
+def t42_versions_compare_numerically():
+    print("T42: configuration versions are compared as numbers")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ide_config(root, "PyCharm1999.1", enableMcpServer="true")
+        ide_config(root, "PyCharm2026.9", enableMcpServer="true")
+        ide_config(root, "PyCharm2026.10", enableMcpServer="false")  # text sort: before 2026.9
+        ide_config(root, "Rider2018.3.2", enableMcpServer="true")
+        ide_config(root, "Rider2018.30", enableMcpServer="true")
+        versions = {v: p.name for v, p in router._ide_config_dirs(root)["PyCharm"]}
+        assert list(versions) == [(1999, 1), (2026, 9), (2026, 10)], versions
+        rider = [v for v, _ in router._ide_config_dirs(root)["Rider"]]
+        assert rider == [(2018, 3, 2), (2018, 30)], rider
+        with settings_with_discovery(root):
+            assert 64462 not in router._discover_ports(), "2026.10 is the newest version"
+        print(f"  {P} 2026.10 is newer than 2026.9, so PyCharm counts as switched off")
+        print(f"  {P} three-part versions compare by their numbers\n")
+
+
+# ── T43: auto-discovery is off by default and yields to an explicit range ────
+def t43_candidate_ports_switch_and_priority():
+    print("T43: auto-discovery is off by default and yields to an explicit port range")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ide_config(root, "GoLand2026.3", enableMcpServer="true")
+
+        with settings_from(_NO_CONFIG, **NO_ENV):
+            assert router._candidate_ports() == list(range(64342, 64352))
+            print(f"  {P} off by default: portStart onwards for portCount ports, as before")
+
+        with settings_with_discovery(root):
+            assert router._candidate_ports() == [64422]
+            print(f"  {P} on: the discovered ports replace the range")
+
+        # An explicit range wins, whether it comes from the config file ...
+        write_config(
+            root / "config.json",
+            {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root), "portCount": 3},
+        )
+        with settings_from(root / "config.json", **NO_ENV):
+            assert router._candidate_ports() == [64342, 64343, 64344]
+            print(f"  {P} on, with portCount in the file: the explicit range is kept")
+
+        # The environment can switch it on too, and name the directory.
+        switched_on = NO_ENV | {
+            "JBMCP_AUTO_DISCOVER_PORTS": "1",
+            "JBMCP_JETBRAINS_CONFIG_DIR": str(root),
+        }
+        with settings_from(_NO_CONFIG, **switched_on):
+            assert router._candidate_ports() == [64422], router._candidate_ports()
+            print(f"  {P} on through JBMCP_AUTO_DISCOVER_PORTS=1, directory from the environment")
+
+        # The other spellings work too, whatever the file says.
+        config = write_config(
+            root / "config.json",
+            {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root)},
+        )
+        for off in ("0", "false", "NO", " Off "):
+            with settings_from(config, **(NO_ENV | {"JBMCP_AUTO_DISCOVER_PORTS": off})):
+                assert router._candidate_ports() == list(range(64342, 64352)), off
+        print(f"  {P} 0, false, no and off turn it off, even where the file has it on")
+
+        for on in ("true", "YES", "on"):
+            switched_on = NO_ENV | {
+                "JBMCP_AUTO_DISCOVER_PORTS": on,
+                "JBMCP_JETBRAINS_CONFIG_DIR": str(root),
+            }
+            with settings_from(_NO_CONFIG, **switched_on):
+                assert router._candidate_ports() == [64422], on
+        print(f"  {P} true, yes and on turn it on, like 1")
+
+        # A port range the file gets wrong is not an explicit range: the value was
+        # rejected and the default is in force, so auto-discovery stays on.
+        write_config(
+            root / "config.json",
+            {
+                "autoDiscoverPorts": True,
+                "jetbrainsConfigDir": str(root),
+                "portStart": "bad",
+            },
+        )
+        with settings_from(root / "config.json", **NO_ENV) as problems:
+            assert router._candidate_ports() == [64422], router._candidate_ports()
+            assert any("'portStart'" in problem for problem in problems), problems
+        print(f"  {P} a rejected portStart is reported and does not count as an explicit range")
+
+        # An explicit range always wins, from the file or from the environment.
+        config = write_config(
+            root / "config.json",
+            {"autoDiscoverPorts": True, "jetbrainsConfigDir": str(root)},
+        )
+        with settings_from(config, **(NO_ENV | {"JBMCP_PORT_START": "70000"})):
+            assert router._candidate_ports() == list(range(70000, 70010))
+            print(f"  {P} on, with JBMCP_PORT_START set: the explicit range is kept\n")
+
+
+# ── T44: auto-discovery finding nothing is reported clearly ──────────────────
+async def t44_discovery_found_nothing_is_reported():
+    print("T44: auto-discovery finding nothing is reported clearly")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)  # no IDE configuration at all
+        (root / "Toolbox").mkdir()
+        mock = AsyncMock()
+        router._http = mock
+        try:
+            with settings_with_discovery(root):
+                assert router._candidate_ports() == []
+                try:
+                    await router._route(_fake_path("project_a"))
+                    raise AssertionError("should have raised RuntimeError")
+                except RuntimeError as e:
+                    routing_error = str(e)
+                try:
+                    await router.handle_list_tools()
+                    raise AssertionError("should have raised RuntimeError")
+                except RuntimeError as e:
+                    listing_error = str(e)
+            assert "No JetBrains IDE found" in routing_error, routing_error
+            for message in (routing_error, listing_error):
+                assert "auto-discovery found no IDE" in message and str(root) in message, message
+            assert not mock.post.called, "with no port to probe, nothing is sent"
+            print(f"  {P} nothing probed; routing and tool listing both say why\n")
+        finally:
+            reset()
+
+
+# ── T45: the default configuration directory follows the platform ────────────
+def t45_default_config_dir_per_platform():
+    print("T45: the default configuration directory follows the platform")
+    home = Path("/home/tester")
+    cases = [
+        ("darwin", {}, home / "Library" / "Application Support" / "JetBrains"),
+        ("linux", {}, home / ".config" / "JetBrains"),
+        ("linux", {"XDG_CONFIG_HOME": "/xdg"}, Path("/xdg/JetBrains")),
+        (
+            "win32",
+            {"APPDATA": r"C:\Users\tester\AppData\Roaming"},
+            Path(r"C:\Users\tester\AppData\Roaming") / "JetBrains",
+        ),
+        ("win32", {}, home / "AppData" / "Roaming" / "JetBrains"),
+    ]
+    for platform, env, expected in cases:
+        overrides = dict.fromkeys(("XDG_CONFIG_HOME", "APPDATA"))
+        overrides.update(env)
+        with (
+            patch.object(router.sys, "platform", platform),
+            patch.object(router.Path, "home", return_value=home),
+            env_overrides(**overrides),
+        ):
+            actual = router._default_jetbrains_config_dir()
+        assert actual == expected, f"{platform} {env}: expected {expected}, got {actual}"
+        print(f"  {P} {platform} {env or '(defaults)'} -> {expected}")
+    print()
 
 
 # ── T4: _post RemoteProtocolError → retry once, succeed ──────────────────────
@@ -1928,6 +2198,13 @@ async def run():
     t36_bad_environment_variable_still_raises()
     t37_config_path_from_env()
     t38_main_reports_config_problems()
+    t39_discover_ports_from_ide_configs()
+    t40_newest_version_decides_switched_off()
+    t41_recorded_ports_are_included()
+    t42_versions_compare_numerically()
+    t43_candidate_ports_switch_and_priority()
+    await t44_discovery_found_nothing_is_reported()
+    t45_default_config_dir_per_platform()
     await t4_stale_retry()
     await t5_404_retry()
     await t6_no_infinite_retry()
@@ -1961,7 +2238,7 @@ async def run():
     await t56_probes_survive_denying_the_probe_tool()
     await t57_sdk_handler_refuses_denied_tool()
     print("=" * 55)
-    print("All 43 tests PASSED \u2705")
+    print("All 50 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())
