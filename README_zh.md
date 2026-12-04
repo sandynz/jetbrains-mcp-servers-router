@@ -87,6 +87,8 @@ tool_timeout_sec = 600
 | `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP 写入超时时间，单位秒 |
 | `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP 连接池超时时间，单位秒 |
 | `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
+| `JBMCP_PROBE_TIMEOUT` | `probeTimeout` | `10` | 单次路由探测（`get_repositories`）和 `tools/list` 的读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用，禁用后 `tools/list` 按 `JBMCP_READ_TIMEOUT` 处理 |
+| `JBMCP_PROBE_BUDGET` | `probeBudget` | `60` | 探测超时或失败时的重试总时长，单位秒；设为 `0`、`none`、`off` 或 `disabled` 则不限时长 |
 | `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
 | `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
 | `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
@@ -143,9 +145,27 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 ## 路由机制
 
 1. **首次调用某项目** — 并发探测所有候选端口，对每个响应的 IDE 调用 `get_repositories`，匹配归一化后的项目路径，结果写入缓存。
-2. **后续调用** — 优先查缓存。若缓存中的 IDE 已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
+2. **后续调用** — 优先查缓存。若缓存中的 IDE 明确答复已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
 3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。
 4. **工具结果** — IDE 返回的 `isError` 标志和 `structuredContent` 原样透传，IDE 侧的失败（工具不存在、`projectPath` 被拒绝）会以调用失败的形式到达 agent，而不是"成功 + 错误文本"。`text`、`image`、`resource` 内容块按原类型转发，其余类型整体包装为 JSON 文本块。
+
+### 探测繁忙的 IDE
+
+每次路由探测（`get_repositories`）都使用自己较短的读取超时 `JBMCP_PROBE_TIMEOUT`，而不是工具调用的读取超时。一次探测有三种结果：
+
+| 应答 | 含义 | 路由器的处理 |
+|------|------|-------------|
+| IDE 接受 `projectPath` | 项目在该 IDE 中打开 | 路由到它 |
+| 连接被拒、IDE 拒绝 `projectPath`、HTTP 401 | 该端口没有 IDE，或它没有打开该项目 | 跳过该端口 |
+| 读取超时、连接被 IDE 断开、HTTP 5xx | 不确定：IDE 可能只是繁忙 | 在 `JBMCP_PROBE_BUDGET` 时限内重试 |
+
+重试是为了让响应慢的 IDE 仍可被路由：只要在时限内应答，就照常路由。若时限耗尽仍无应答，路由器**不会**把沉默当作"项目已关闭"，而是保留缓存条目，并以「IDE 繁忙」错误让本次调用失败，不重新扫描全部端口，agent 稍后重试即可。
+
+过载的 IDE 不只是不再应答，还可能进一步一建立连接就断开、拒绝连接，或来不及接受连接。连接被断开说明端口上有东西，所以不论在哪个端口、哪种平台上，这都按「不确定」处理。只要已知端口背后有 IDE，连接被拒或连接超时同样按「不确定」处理，探测继续重试：一是同一次探测此前已有一次结果不确定；二是在 Windows 以外的平台上，路由器已与其建立会话的端口出现连接超时而不是被拒（Windows 上空端口也是这种表现，所以那里不算）。除此之外的连接被拒都表示端口上没有东西，已退出的 IDE 与繁忙的 IDE 正是靠这一点区分的。因读取超时或连接被断开而失败的探测，只在时限耗尽时告警一次，而不是每次尝试都告警；HTTP 错误状态码则是每次出现都记录一条。
+
+该超时覆盖一次完整的尝试，包含会话握手：端点在握手阶段卡住时只消耗一次超时，而不是两次。`tools/list` 也使用同一超时，因为它会被发到每个候选端口；探测超时禁用后，`tools/list` 按 `JBMCP_READ_TIMEOUT` 处理。
+
+返回 `401` 的端口是 IDE 的受限端点（需要授权 token），会被静默跳过。
 
 ## 缓存说明
 
