@@ -109,6 +109,7 @@ If a future JetBrains tool adds a `timeout` argument with unclear units or seman
 1. **First call for a project** — the router probes all candidate ports concurrently, calls `get_repositories` on each responding IDE, and matches the normalized project path. The result is written to the cache.
 2. **Subsequent calls** — the cache is checked first. If the cached IDE no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
 3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project.
+4. **Tool results** — the IDE's `isError` flag and `structuredContent` are passed through unchanged, so an IDE-side failure (unknown tool, rejected `projectPath`) reaches the agent as a failed call instead of "success + error text". `text`, `image` and `resource` content blocks are forwarded as typed content; anything else is wrapped as a JSON text block.
 
 ## Cache
 

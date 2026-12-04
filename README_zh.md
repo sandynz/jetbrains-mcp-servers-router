@@ -109,6 +109,7 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 1. **首次调用某项目** — 并发探测所有候选端口，对每个响应的 IDE 调用 `get_repositories`，匹配归一化后的项目路径，结果写入缓存。
 2. **后续调用** — 优先查缓存。若缓存中的 IDE 已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
 3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。
+4. **工具结果** — IDE 返回的 `isError` 标志和 `structuredContent` 原样透传，IDE 侧的失败（工具不存在、`projectPath` 被拒绝）会以调用失败的形式到达 agent，而不是"成功 + 错误文本"。`text`、`image`、`resource` 内容块按原类型转发，其余类型整体包装为 JSON 文本块。
 
 ## 缓存说明
 
