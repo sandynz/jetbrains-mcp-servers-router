@@ -75,20 +75,39 @@ tool_timeout_sec = 600
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `JBMCP_PORT_START` | `64342` | First port to probe |
-| `JBMCP_PORT_COUNT` | `10` | Number of consecutive ports to scan |
-| `JBMCP_HOST` | `127.0.0.1` | IDE host |
-| `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | Route cache file path |
-| `JBMCP_DEFAULT_PROJECT` | — | Fallback project path when CWD is unknown |
-| `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP connect timeout in seconds |
-| `JBMCP_READ_TIMEOUT` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `off`, or `disabled` to disable |
-| `JBMCP_WRITE_TIMEOUT` | `10` | HTTP write timeout in seconds |
-| `JBMCP_POOL_TIMEOUT` | `5` | HTTP connection-pool timeout in seconds |
-| `JBMCP_TIMEOUT_GRACE` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |
-| `JBMCP_DEBUG` | — | Set to `1` to enable debug logging |
-| `JBMCP_LOG_FILE` | — | Optional log file path (logs go to stderr **and** the file) |
+| Variable | Config key | Default | Description |
+|----------|------------|---------|-------------|
+| `JBMCP_PORT_START` | `portStart` | `64342` | First port to probe |
+| `JBMCP_PORT_COUNT` | `portCount` | `10` | Number of consecutive ports to scan (at least 1) |
+| `JBMCP_HOST` | `host` | `127.0.0.1` | IDE host |
+| `JBMCP_CACHE` | `cachePath` | `~/.jetbrains-mcp-router/cache.json` | Route cache file path |
+| `JBMCP_DEFAULT_PROJECT` | `defaultProject` | — | Fallback project path when CWD is unknown |
+| `JBMCP_CONNECT_TIMEOUT` | `connectTimeout` | `1.5` | HTTP connect timeout in seconds |
+| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `off`, or `disabled` to disable |
+| `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP write timeout in seconds |
+| `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP connection-pool timeout in seconds |
+| `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |
+| `JBMCP_DEBUG` | `debug` | `false` | Set to `1` to enable debug logging |
+| `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | Log file path (logs go to stderr **and** the file); set to an empty string to disable file logging |
+| `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | Config file path |
+
+## Config File
+
+The same settings can be given in a JSON file, so they live with the router instead of being copied into every coding agent's environment. The file is `~/.jetbrains-mcp-router/config.json` unless `JBMCP_CONFIG` points elsewhere:
+
+```json
+{
+  "portStart": 64342,
+  "portCount": 10,
+  "readTimeout": 120,
+  "logFile": "/path/to/router.log"
+}
+```
+
+- **Priority**: environment variable → config file → built-in default. A set environment variable always wins over the file, so it stays the quick way to override a single setting. Without a config file the router behaves exactly as if only environment variables existed.
+- **Types**: the file is JSON, so each value must have the JSON type of the example above, not the text form used in an environment variable. `"portStart": "64342"` is rejected, and a setting that can be disabled takes `null` in the file where the environment variable takes `none` (`"readTimeout": null`).
+- **Mistakes are reported, not fatal**: an unknown key or an invalid value is logged as a warning and that setting falls back to its default; a file that is not a valid JSON object is ignored altogether. The warnings are written once at startup, to stderr and to the log file. An invalid *environment variable* still stops the router, as before.
+- **Paths** are used as given: `~` is not expanded, same as with the environment variables.
 
 ## Router Timeout
 
