@@ -87,6 +87,8 @@ tool_timeout_sec = 600
 | `JBMCP_WRITE_TIMEOUT` | `10` | HTTP write timeout in seconds |
 | `JBMCP_POOL_TIMEOUT` | `5` | HTTP connection-pool timeout in seconds |
 | `JBMCP_TIMEOUT_GRACE` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |
+| `JBMCP_PROBE_TIMEOUT` | `10` | Read timeout in seconds for a single routing probe (`get_repositories`) and for `tools/list`; set to `0`, `none`, `off`, or `disabled` to disable, in which case `tools/list` goes by `JBMCP_READ_TIMEOUT` |
+| `JBMCP_PROBE_BUDGET` | `60` | Seconds to keep retrying probes that time out or fail; set to `0`, `none`, `off`, or `disabled` to retry without limit |
 | `JBMCP_DEBUG` | — | Set to `1` to enable debug logging |
 | `JBMCP_LOG_FILE` | — | Optional log file path (logs go to stderr **and** the file) |
 
@@ -107,8 +109,26 @@ If a future JetBrains tool adds a `timeout` argument with unclear units or seman
 ## How Routing Works
 
 1. **First call for a project** — the router probes all candidate ports concurrently, calls `get_repositories` on each responding IDE, and matches the normalized project path. The result is written to the cache.
-2. **Subsequent calls** — the cache is checked first. If the cached IDE no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
+2. **Subsequent calls** — the cache is checked first. If the cached IDE answers that it no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
 3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project.
+
+### Probing a Busy IDE
+
+Every routing probe (`get_repositories`) has its own short read timeout, `JBMCP_PROBE_TIMEOUT`, instead of the tool read timeout. One probe can end three ways:
+
+| Answer | Meaning | What the router does |
+|--------|---------|----------------------|
+| The IDE accepts `projectPath` | The project is open there | Route to it |
+| Connection refused, the IDE rejects `projectPath`, or HTTP 401 | No IDE on that port, or it does not have the project | Skip the port |
+| Read timeout, a connection the IDE cuts, or HTTP 5xx | Inconclusive: the IDE may just be busy | Retry for up to `JBMCP_PROBE_BUDGET` |
+
+Retrying is what keeps a slow IDE routable: an IDE that answers within the budget is routed as usual. If the budget runs out with no answer, the router does **not** treat the silence as "project closed". It keeps the cached entry and fails the call with an "IDE busy" error instead of re-scanning every port, so the agent can simply retry later.
+
+An overloaded IDE does not only stop answering. It can go on to cut the connection as soon as it is made, to refuse connections, or to stop accepting them in time. A cut connection means that something is on the port, so it counts as inconclusive wherever it happens. Where the port is known to have an IDE behind it, a refused or unanswered connection counts as inconclusive as well, so the probe goes on retrying: after an earlier attempt of the same probe was inconclusive, and — everywhere but on Windows, where a port with nothing on it behaves that way — when the connection times out rather than being refused on a port the router already has a session with. Any other refused connection is a port with nothing on it, which is how an IDE that has quit is told from one that is busy. A probe that fails on a timeout or a cut connection warns of it once, when the budget runs out, and not on every attempt; an HTTP error status is logged as it comes.
+
+The timeout covers one whole attempt, the session handshake included: an endpoint that stalls during the handshake costs one timeout, not two. `tools/list` uses the same timeout, since it is sent to every candidate port; with the probe timeout disabled, it goes by `JBMCP_READ_TIMEOUT`.
+
+A port that answers `401` is an IDE's restricted endpoint (it needs an auth token). It is skipped quietly.
 
 ## Cache
 
