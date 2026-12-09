@@ -20,7 +20,7 @@ Exposes a single MCP server over stdio. On each tool call it:
 Environment variables
 ---------------------
 JBMCP_PORT_START       First port to probe  (default: 64342)
-JBMCP_PORT_COUNT       Number of ports      (default: 10)
+JBMCP_PORT_COUNT       Number of ports, at least 1  (default: 10)
 JBMCP_HOST             IDE host             (default: 127.0.0.1)
 JBMCP_CACHE            Cache file path      (default: ~/.jetbrains-mcp-router/cache.json)
 JBMCP_DEFAULT_PROJECT  Fallback project when no projectPath in args and CWD unknown
@@ -33,6 +33,18 @@ JBMCP_TIMEOUT_GRACE    Extra seconds added when deriving router timeout from too
 JBMCP_DEBUG            Set to 1 to include DEBUG messages on stderr
 JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.log);
                          set to empty string to disable file logging
+JBMCP_CONFIG           Config file path    (default: ~/.jetbrains-mcp-router/config.json)
+JBMCP_AUTO_DISCOVER_PORTS  1/true/yes/on: read the ports to probe from the installed IDEs'
+                            configuration instead of scanning the port range (default: off)
+JBMCP_JETBRAINS_CONFIG_DIR  Directory that holds the IDEs' configuration, for port
+                            auto-discovery (default: the platform's JetBrains directory)
+
+Config file
+-----------
+Every setting above can also be given in the JSON config file, under a different name
+(see _apply_settings). A set environment variable always wins over the file, and a setting
+that is in neither falls back to the built-in default, so without a file the router
+behaves exactly as if only environment variables existed.
 """
 
 from __future__ import annotations
@@ -41,7 +53,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -53,52 +68,426 @@ from mcp.server.stdio import stdio_server
 log = logging.getLogger(__name__)
 
 # ── Configuration ─────────────────────────────────────────────────────────────
+#
+# Each setting is resolved as: environment variable, else config file, else default.
+# Importing this module applies only the first and the last of those, which is the
+# environment-only behaviour; main() then layers the config file underneath them.
 
-_PORT_START = int(os.environ.get("JBMCP_PORT_START", "64342"))
-_PORT_COUNT = int(os.environ.get("JBMCP_PORT_COUNT", "10"))
-_HOST = os.environ.get("JBMCP_HOST", "127.0.0.1")
-_CACHE_PATH = Path(
-    os.environ.get(
-        "JBMCP_CACHE",
-        str(Path.home() / ".jetbrains-mcp-router" / "cache.json"),
-    )
-)
 _TIMEOUT_UNSET = object()
+_RUNTIME_DIR = Path.home() / ".jetbrains-mcp-router"
+_CONFIG_PATH = Path(os.environ.get("JBMCP_CONFIG") or _RUNTIME_DIR / "config.json")
 
 
-def _float_env(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
+# Validators for the values a setting may take, as Python values. The config file is
+# JSON, so its values are validated as they are: a string is never accepted as a number.
+# They raise ValueError naming the offending source.
+
+_OFF_KEYWORDS = {"0", "none", "null", "off", "disabled"}  # environment spellings of "off"
+
+
+def _to_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
+def _to_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if value < 1:
+        raise ValueError(f"{name} must be at least 1, got {value!r}")
+    return value
+
+
+def _to_positive_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    if value <= 0:
+        raise ValueError(f"{name} must be greater than 0, got {value!r}")
+    return float(value)
+
+
+def _to_optional_float(value: Any, name: str) -> float | None:
+    """Validate a number that can also be off: ``null`` in the file, ``none`` in the env."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number or null, got {value!r}")
+    if value <= 0:
+        return None
+    return float(value)
+
+
+def _to_timeout_grace(value: Any, name: str) -> float:
+    return _to_optional_float(value, name) or 0.0
+
+
+def _to_str(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {value!r}")
+    return value
+
+
+def _to_path(value: Any, name: str) -> Path:
+    return Path(_to_str(value, name))
+
+
+def _to_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false, got {value!r}")
+    return value
+
+
+# Environment variables are plain text, so they are turned into a value first.
+
+
+def _int_from_text(raw: str, name: str) -> int:
     try:
-        value = float(raw)
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _float_from_text(raw: str, name: str) -> float:
+    try:
+        return float(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number, got {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"{name} must be greater than 0, got {raw!r}")
-    return value
 
 
-def _optional_float_env(name: str, default: float | None) -> float | None:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    if raw.lower() in {"0", "none", "null", "off", "disabled"}:
+def _optional_float_from_text(raw: str, name: str) -> float | None:
+    if raw.lower() in _OFF_KEYWORDS:
         return None
     try:
-        value = float(raw)
+        return float(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number or 'none', got {raw!r}") from exc
-    if value <= 0:
+
+
+_TRUE_KEYWORDS = {"1", "true", "yes", "on"}
+_FALSE_KEYWORDS = {"0", "false", "no", "off"}
+
+
+def _bool_from_text(raw: str, name: str) -> bool:
+    keyword = raw.strip().lower()
+    if keyword in _TRUE_KEYWORDS:
+        return True
+    if keyword in _FALSE_KEYWORDS:
+        return False
+    raise ValueError(f"{name} must be true or false, got {raw!r}")
+
+
+# How to read each validator's value from an environment variable. A validator that is
+# not listed takes the text as it is.
+_TEXT_PARSERS: dict[Callable[[Any, str], Any], Callable[[str, str], Any]] = {
+    _to_int: _int_from_text,
+    _to_positive_int: _int_from_text,
+    _to_positive_float: _float_from_text,
+    _to_optional_float: _optional_float_from_text,
+    _to_timeout_grace: _optional_float_from_text,
+    _to_bool: _bool_from_text,
+}
+
+
+def _setting(
+    env: str,
+    key: str,
+    default: Any,
+    convert: Callable[[Any, str], Any],
+    file_settings: dict[str, Any],
+    problems: list[str],
+    *,
+    empty_means_unset: bool = True,
+    truthy_env: bool = False,
+) -> Any:
+    """Resolve one setting: environment variable, else config file, else ``default``.
+
+    An invalid environment variable raises, as it always has. An invalid config file
+    value is reported through ``problems`` and falls back to ``default``. An empty
+    environment variable counts as unset unless ``empty_means_unset`` is off.
+
+    ``truthy_env`` is for ``JBMCP_DEBUG`` alone: upstream has always turned it on by any
+    non-empty value, ``0`` and ``false`` included, and that is kept. A switch added
+    later must not use it, so that ``0`` and ``false`` can turn the switch off.
+    """
+    raw = os.environ.get(env)
+    if raw is not None and (raw != "" or not empty_means_unset):
+        if truthy_env:
+            return True
+        parse_text = _TEXT_PARSERS.get(convert)
+        return convert(raw if parse_text is None else parse_text(raw, env), env)
+
+    if key in file_settings:
+        source = f"Config key {key!r}"
+        try:
+            return convert(file_settings[key], source)
+        except ValueError as exc:
+            problems.append(f"{exc}; using the default ({default!r})")
+    # The default goes through the same converter, so a setting has one type whichever
+    # of the three places it came from.
+    return convert(default, f"default for {key}")
+
+
+def _apply_settings(file_settings: dict[str, Any], problems: list[str]) -> set[str]:
+    """Resolve every setting and store it in its module attribute.
+
+    Returns the config keys that were looked up, so that unknown ones can be reported.
+    """
+    global _PORT_START, _PORT_COUNT, _HOST, _CACHE_PATH, _DEFAULT_PROJECT, _DEBUG
+    global _CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS, _WRITE_TIMEOUT_SECONDS
+    global _POOL_TIMEOUT_SECONDS, _TIMEOUT_GRACE_SECONDS, _LOG_FILE
+    global _AUTO_DISCOVER_PORTS, _JETBRAINS_CONFIG_DIR, _PORT_RANGE_EXPLICIT
+
+    looked_up: set[str] = set()
+    rejected: set[str] = set()  # config keys whose file value was not usable
+
+    def take(env, key, default, convert=_to_str, **flags):
+        looked_up.add(key)
+        before = len(problems)
+        value = _setting(env, key, default, convert, file_settings, problems, **flags)
+        if len(problems) > before:
+            rejected.add(key)
+        return value
+
+    # Ports and host: here an empty environment variable is a value, as it always was.
+    _PORT_START = take(
+        "JBMCP_PORT_START", "portStart", 64342, _to_int, empty_means_unset=False
+    )
+    _PORT_COUNT = take(
+        "JBMCP_PORT_COUNT", "portCount", 10, _to_positive_int, empty_means_unset=False
+    )
+    # Whether the port range was configured rather than defaulted; an explicit range
+    # means the user wants exactly those ports, so auto-discovery steps aside. A value
+    # the file got wrong does not count: it was rejected, and the default is in force.
+    _PORT_RANGE_EXPLICIT = bool(
+        os.environ.get("JBMCP_PORT_START")
+        or os.environ.get("JBMCP_PORT_COUNT")
+        or {"portStart", "portCount"} & (file_settings.keys() - rejected)
+    )
+    _HOST = take("JBMCP_HOST", "host", "127.0.0.1", empty_means_unset=False)
+    _CACHE_PATH = take(
+        "JBMCP_CACHE",
+        "cachePath",
+        str(_RUNTIME_DIR / "cache.json"),
+        _to_path,
+        empty_means_unset=False,
+    )
+    _DEFAULT_PROJECT = take("JBMCP_DEFAULT_PROJECT", "defaultProject", "")
+
+    # Timeouts in seconds; the optional ones may also be off (none in the env, null in
+    # the file).
+    _CONNECT_TIMEOUT_SECONDS = take(
+        "JBMCP_CONNECT_TIMEOUT", "connectTimeout", 1.5, _to_positive_float
+    )
+    _READ_TIMEOUT_SECONDS = take(
+        "JBMCP_READ_TIMEOUT", "readTimeout", 60.0, _to_optional_float
+    )
+    _WRITE_TIMEOUT_SECONDS = take(
+        "JBMCP_WRITE_TIMEOUT", "writeTimeout", 10.0, _to_positive_float
+    )
+    _POOL_TIMEOUT_SECONDS = take(
+        "JBMCP_POOL_TIMEOUT", "poolTimeout", 5.0, _to_positive_float
+    )
+    _TIMEOUT_GRACE_SECONDS = take(
+        "JBMCP_TIMEOUT_GRACE", "timeoutGrace", 5.0, _to_timeout_grace
+    )
+
+    # Logging. An empty log file means "no file logging", so empty is a real value. The
+    # default sits next to the cache file, which is why this comes after _CACHE_PATH.
+    _LOG_FILE = take(
+        "JBMCP_LOG_FILE",
+        "logFile",
+        str(_CACHE_PATH.parent / "router.log"),
+        empty_means_unset=False,
+    )
+    _DEBUG = take("JBMCP_DEBUG", "debug", False, _to_bool, truthy_env=True)
+
+    # Port auto-discovery, see _candidate_ports(). Unlike JBMCP_DEBUG it is a real
+    # switch: 0, false, no and off turn it off, also where the file has it on.
+    _AUTO_DISCOVER_PORTS = take(
+        "JBMCP_AUTO_DISCOVER_PORTS", "autoDiscoverPorts", False, _to_bool
+    )
+    _JETBRAINS_CONFIG_DIR = take("JBMCP_JETBRAINS_CONFIG_DIR", "jetbrainsConfigDir", "")
+    return looked_up
+
+
+def _read_config_file(path: Path, problems: list[str]) -> dict[str, Any]:
+    """Return the JSON object in the config file, or ``{}`` when there is no usable one."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as exc:
+        problems.append(f"Config file {path} could not be read ({exc}); ignoring it")
+        return {}
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        problems.append(f"Config file {path} is not valid JSON ({exc}); ignoring it")
+        return {}
+    if not isinstance(data, dict):
+        kind = type(data).__name__
+        problems.append(
+            f"Config file {path} must contain a JSON object, not {kind}; ignoring it"
+        )
+        return {}
+    return data
+
+
+def _load_settings(config_path: Path | None = None) -> list[str]:
+    """Apply the config file underneath the environment variables.
+
+    The file only fills in what the environment leaves unset, so having no file is the
+    environment-only behaviour. Returns the problems found in the file, for the caller
+    to report once logging is ready.
+    """
+    problems: list[str] = []
+    file_settings = _read_config_file(
+        _CONFIG_PATH if config_path is None else config_path, problems
+    )
+    looked_up = _apply_settings(file_settings, problems)
+    for key in sorted(set(file_settings) - looked_up):
+        problems.append(f"Config key {key!r} is not recognised and was ignored")
+    return problems
+
+
+_apply_settings({}, [])
+
+
+# ── Port auto-discovery ───────────────────────────────────────────────────────
+
+_MCP_BASE_PORT = 64342  # BASE_MCP_PORT in the IDE's McpServerSettings
+_MCP_PORT_STEP = 20  # PORT_STEP there
+# Start of the configuration directory name of each IDE, and the multiple of the port
+# step its built-in MCP server uses by default. Mirrors getPortOffset() there.
+_IDE_PORT_STEPS = {
+    "IntelliJIdea": 0,
+    "CLion": 1,
+    "DataGrip": 3,
+    "GoLand": 4,
+    "PhpStorm": 5,
+    "PyCharm": 6,
+    "Rider": 7,
+    "RubyMine": 8,
+    "RustRover": 9,
+    "WebStorm": 10,
+}
+# "<IDE><version>", for example IntelliJIdea2026.3. A suffix such as "-backup" or a
+# product the router has no port for means the directory is not one to go by.
+_IDE_CONFIG_DIR = re.compile(r"^(?P<product>[A-Za-z]+)(?P<version>\d{4}\.\d+(?:\.\d+)*)$")
+
+
+def _default_jetbrains_config_dir() -> Path:
+    """The directory the IDEs keep their per-version configuration in on this platform."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / "JetBrains"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "JetBrains"
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / "JetBrains"
+
+
+def _ide_config_dirs(root: Path) -> dict[str, list[tuple[tuple[int, ...], Path]]]:
+    """Group the IDE configuration directories under ``root``: IDE → [(version, path)].
+
+    Only directories named after a known IDE followed by a version are returned, which
+    leaves out unrelated entries such as Toolbox or Fleet, and suffixed old copies.
+    Each IDE's list is sorted by version, newest last.
+    """
+    found: dict[str, list[tuple[tuple[int, ...], Path]]] = {}
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        match = _IDE_CONFIG_DIR.match(entry.name)
+        if not entry.is_dir() or match is None or match["product"] not in _IDE_PORT_STEPS:
+            continue
+        version = tuple(int(part) for part in match["version"].split("."))
+        found.setdefault(match["product"], []).append((version, entry))
+    for installed in found.values():
+        installed.sort()
+    return found
+
+
+def _read_mcp_server_options(config_dir: Path) -> dict[str, str] | None:
+    """The options of the ``McpServerSettings`` component in an IDE's ``mcpServer.xml``.
+
+    ``None`` when there is no file or no such component: a file that only holds other
+    components, such as the legacy plugin's settings, says nothing about this server.
+    """
+    try:
+        root = ET.parse(config_dir / "options" / "mcpServer.xml").getroot()
+    except (OSError, ET.ParseError):
         return None
-    return value
+    for component in root.iter("component"):
+        if component.get("name") == "McpServerSettings":
+            return {opt.get("name"): opt.get("value") for opt in component.iter("option")}
+    return None
 
 
-_CONNECT_TIMEOUT_SECONDS = _float_env("JBMCP_CONNECT_TIMEOUT", 1.5)
-_READ_TIMEOUT_SECONDS = _optional_float_env("JBMCP_READ_TIMEOUT", 60.0)
-_WRITE_TIMEOUT_SECONDS = _float_env("JBMCP_WRITE_TIMEOUT", 10.0)
-_POOL_TIMEOUT_SECONDS = _float_env("JBMCP_POOL_TIMEOUT", 5.0)
-_TIMEOUT_GRACE_SECONDS = _optional_float_env("JBMCP_TIMEOUT_GRACE", 5.0) or 0.0
+def _port_number(raw: str | None) -> int | None:
+    if raw is not None and raw.isdigit() and 0 < int(raw) < 65536:
+        return int(raw)
+    return None
+
+
+def _discover_ports() -> list[int]:
+    """The ports the installed IDEs' MCP servers may listen on, in ascending order.
+
+    For each IDE, the newest configuration version decides whether its server has been
+    switched off explicitly, in which case the IDE contributes nothing. Otherwise the
+    IDE's default port is taken, together with the port recorded in the settings of any
+    of its versions: an IDE that finds its default port taken moves to another one and
+    writes the new port there.
+    """
+    root = Path(_JETBRAINS_CONFIG_DIR or _default_jetbrains_config_dir())
+    dirs = _ide_config_dirs(root)
+    ports: set[int] = set()
+    for product, steps in _IDE_PORT_STEPS.items():
+        installed = dirs.get(product)
+        if not installed:
+            continue
+        newest = _read_mcp_server_options(installed[-1][1])
+        if newest is not None and newest.get("enableMcpServer") == "false":
+            continue
+        ports.add(_MCP_BASE_PORT + _MCP_PORT_STEP * steps)
+        for index, (_, config_dir) in enumerate(installed):
+            if index == len(installed) - 1:
+                options = newest
+            else:
+                options = _read_mcp_server_options(config_dir)
+            port = _port_number(options.get("mcpServerPort") if options else None)
+            if port is not None:
+                ports.add(port)
+    return sorted(ports)
+
+
+def _candidate_ports() -> list[int]:
+    """The ports to probe, in ascending order.
+
+    By default ``portStart`` and the ``portCount - 1`` ports after it. With
+    ``autoDiscoverPorts`` switched on, the ports come from the installed IDEs'
+    configuration instead, and are read afresh on every call, so that an IDE which has
+    moved to another port is found without restarting the router. A port range that was
+    configured explicitly is honoured as it is and switches auto-discovery off.
+    """
+    if _AUTO_DISCOVER_PORTS and not _PORT_RANGE_EXPLICIT:
+        return _discover_ports()
+    return list(range(_PORT_START, _PORT_START + _PORT_COUNT))
+
+
+def _scanned_ports_description(ports: list[int] | None = None) -> str:
+    """Say which ports were probed, for "no IDE found" errors."""
+    if ports is None:
+        ports = _candidate_ports()
+    if ports:
+        listed = ", ".join(str(port) for port in ports)
+        return f"Scanned {len(ports)} port(s): {listed}."
+    root = _JETBRAINS_CONFIG_DIR or _default_jetbrains_config_dir()
+    return f"No port was scanned: port auto-discovery found no IDE under {root}."
 
 
 def _stream_url(port: int) -> str:
@@ -474,7 +863,7 @@ async def _discover_ide(project_path: str) -> str | None:
         return url, await _project_matches_at(url, normalized)
 
     results = await asyncio.gather(
-        *(probe(p) for p in range(_PORT_START, _PORT_START + _PORT_COUNT)),
+        *(probe(p) for p in _candidate_ports()),
         return_exceptions=True,
     )
     for item in results:
@@ -507,7 +896,7 @@ async def _route(project_path: str) -> str:
     if url is None:
         raise RuntimeError(
             f"No JetBrains IDE found for project: {normalized}\n"
-            f"Scanned {_PORT_COUNT} port(s) starting at {_PORT_START}. "
+            f"{_scanned_ports_description()} "
             "Is the IDE running with its built-in MCP server enabled?"
         )
     _route_cache[normalized] = url
@@ -548,8 +937,9 @@ async def handle_list_tools() -> list[types.Tool]:
             log.warning("tools/list at port %d failed unexpectedly: %s", port, exc)
             return []
 
+    ports = _candidate_ports()
     all_results = await asyncio.gather(
-        *(_fetch_from(p) for p in range(_PORT_START, _PORT_START + _PORT_COUNT)),
+        *(_fetch_from(p) for p in ports),
         return_exceptions=False,
     )
     for tools in all_results:
@@ -566,7 +956,7 @@ async def handle_list_tools() -> list[types.Tool]:
 
     if not seen:
         raise RuntimeError(
-            f"No JetBrains IDE found in ports {_PORT_START}–{_PORT_START + _PORT_COUNT - 1}. "
+            f"No JetBrains IDE found. {_scanned_ports_description(ports)} "
             "Start an IDE with MCP server enabled."
         )
     log.info("Returning %d tools (union of all responding IDEs)", len(seen))
@@ -581,12 +971,8 @@ async def handle_call_tool(
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
     args = dict(arguments or {})
 
-    # Resolve projectPath: arg → env var → CWD; always re-inject normalised absolute path
-    project_path: str = (
-        args.get("projectPath")
-        or os.environ.get("JBMCP_DEFAULT_PROJECT", "")
-        or os.getcwd()
-    )
+    # Resolve projectPath: arg → setting → CWD; always re-inject normalised absolute path
+    project_path: str = args.get("projectPath") or _DEFAULT_PROJECT or os.getcwd()
     resolved = str(Path(project_path).resolve())
     args["projectPath"] = resolved
     read_timeout = _resolve_tool_read_timeout(name, args)
@@ -635,13 +1021,14 @@ async def _run() -> None:
 
 
 def _make_log_handlers() -> list[logging.Handler]:
-    stderr_level = logging.DEBUG if os.environ.get("JBMCP_DEBUG") else logging.WARNING
+    # The two log settings are read here, not just at startup, so that they take effect
+    # whether they come from the config file (_DEBUG, _LOG_FILE) or the environment.
+    debug = os.environ.get("JBMCP_DEBUG") or _DEBUG
     stderr_handler = logging.StreamHandler(sys.stderr)
-    stderr_handler.setLevel(stderr_level)
+    stderr_handler.setLevel(logging.DEBUG if debug else logging.WARNING)
     handlers: list[logging.Handler] = [stderr_handler]
 
-    default_log_file = str(_CACHE_PATH.parent / "router.log")
-    log_file = os.environ.get("JBMCP_LOG_FILE", default_log_file)
+    log_file = os.environ.get("JBMCP_LOG_FILE", _LOG_FILE)
     if log_file:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
@@ -653,10 +1040,15 @@ def _make_log_handlers() -> list[logging.Handler]:
 
 def main() -> None:
     fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    # The config file may name the log file, so it has to be read before logging starts.
+    problems = _load_settings()
     handlers = _make_log_handlers()
 
     # Root logger accepts everything; per-handler levels do the filtering.
     logging.basicConfig(level=logging.DEBUG, format=fmt, handlers=handlers)
+    for problem in problems:
+        log.warning("%s", problem)
+
     asyncio.run(_run())
 
 
