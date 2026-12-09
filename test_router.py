@@ -7,13 +7,17 @@
 
 import asyncio
 import json
+import logging
 import os
+import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
+from mcp import types
 
 sys.path.insert(0, str(Path(__file__).parent))
 import router
@@ -157,6 +161,329 @@ def t13_log_file_parent_created():
                 os.environ.pop("JBMCP_LOG_FILE", None)
             else:
                 os.environ["JBMCP_LOG_FILE"] = old
+
+
+# Config-test helpers.
+_NO_CONFIG = Path(__file__).with_name("__no_config_file__.json")  # never exists
+NO_ENV = {  # unset every JBMCP_* variable, so defaults really are defaults
+    "JBMCP_PORT_START": None,
+    "JBMCP_PORT_COUNT": None,
+    "JBMCP_HOST": None,
+    "JBMCP_CACHE": None,
+    "JBMCP_DEFAULT_PROJECT": None,
+    "JBMCP_CONNECT_TIMEOUT": None,
+    "JBMCP_READ_TIMEOUT": None,
+    "JBMCP_WRITE_TIMEOUT": None,
+    "JBMCP_POOL_TIMEOUT": None,
+    "JBMCP_TIMEOUT_GRACE": None,
+    "JBMCP_DEBUG": None,
+    "JBMCP_LOG_FILE": None,
+    "JBMCP_DENY_TOOLS": None,
+}
+
+
+@contextmanager
+def env_overrides(**values):
+    """Temporarily set environment variables; a value of None unsets the variable."""
+    saved = {name: os.environ.get(name) for name in values}
+    for name, value in values.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@contextmanager
+def settings_from(config_path, **env):
+    """Load settings from ``config_path`` under temporary environment variables.
+
+    Yields the reported problems. On exit the settings are reloaded without any config
+    file, which restores the environment-only state the other tests expect.
+    """
+    try:
+        with env_overrides(**env):
+            yield router._load_settings(config_path)
+    finally:
+        router._load_settings(_NO_CONFIG)
+
+
+def write_config(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+# ── T32: no config file is the environment-only behaviour ────────────────────
+def t32_no_config_file_is_environment_only():
+    print("T32: no config file -> environment-only defaults")
+    defaults = {
+        "_PORT_START": 64342,
+        "_PORT_COUNT": 10,
+        "_HOST": "127.0.0.1",
+        "_CACHE_PATH": Path.home() / ".jetbrains-mcp-router" / "cache.json",
+        "_DEFAULT_PROJECT": "",
+        "_CONNECT_TIMEOUT_SECONDS": 1.5,
+        "_READ_TIMEOUT_SECONDS": 60.0,
+        "_WRITE_TIMEOUT_SECONDS": 10.0,
+        "_POOL_TIMEOUT_SECONDS": 5.0,
+        "_TIMEOUT_GRACE_SECONDS": 5.0,
+        "_DEBUG": False,
+    }
+    with settings_from(_NO_CONFIG, **NO_ENV) as problems:
+        assert problems == [], problems
+        for attr, expected in defaults.items():
+            actual = getattr(router, attr)
+            assert actual == expected and type(actual) is type(expected), (
+                f"{attr}: expected {expected!r}, got {actual!r}"
+            )
+        assert router._LOG_FILE == str(Path.home() / ".jetbrains-mcp-router" / "router.log")
+        print(f"  {P} {len(defaults)} settings and the log file at their built-in defaults")
+
+    env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "none"}
+    with settings_from(_NO_CONFIG, **(NO_ENV | env)):
+        assert router._PORT_START == 70000, "environment variables must still apply"
+        assert router._READ_TIMEOUT_SECONDS is None
+        print(f"  {P} environment variables still apply\n")
+
+
+# ── T33: config file applies, environment variables take priority ────────────
+def t33_config_file_and_env_priority():
+    print("T33: config file applies; environment variables take priority over it")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "logs" / "r.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "portStart": 64000,
+            "portCount": 2,
+            "host": "localhost",
+            "cachePath": str(Path(tmp) / "routes.json"),
+            "defaultProject": _fake_path("from_config"),
+            "connectTimeout": 2.5,
+            "readTimeout": None,  # null = no read timeout, like "none" in the environment
+            "writeTimeout": 3,
+            "poolTimeout": 4.5,
+            "timeoutGrace": 0,  # off: never add grace seconds
+            "logFile": str(log_file),
+            "debug": True,
+        })
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
+            assert router._PORT_START == 64000, router._PORT_START
+            assert router._PORT_COUNT == 2, router._PORT_COUNT
+            assert router._HOST == "localhost", router._HOST
+            assert router._CACHE_PATH == Path(tmp) / "routes.json", router._CACHE_PATH
+            assert router._DEFAULT_PROJECT == _fake_path("from_config")
+            assert router._CONNECT_TIMEOUT_SECONDS == 2.5
+            assert router._READ_TIMEOUT_SECONDS is None
+            assert router._WRITE_TIMEOUT_SECONDS == 3.0
+            assert router._POOL_TIMEOUT_SECONDS == 4.5
+            assert router._TIMEOUT_GRACE_SECONDS == 0.0
+            assert router._LOG_FILE == str(log_file)
+            assert router._DEBUG is True
+            print(f"  {P} all 12 config keys applied")
+
+        env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "30"}
+        with settings_from(config, **(NO_ENV | env)):
+            assert router._PORT_START == 70000, "environment must override the file"
+            assert router._READ_TIMEOUT_SECONDS == 30.0, "environment must override the file"
+            assert router._PORT_COUNT == 2, "untouched keys still come from the file"
+            assert router._HOST == "localhost"
+            print(f"  {P} JBMCP_PORT_START / JBMCP_READ_TIMEOUT win over the file")
+            print(f"  {P} keys the environment leaves alone still come from the file\n")
+
+
+# ── T34: config file problems are reported, not fatal ────────────────────────
+def t34_config_file_problems_are_reported_not_fatal():
+    print("T34: config file problems are reported, not fatal")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = write_config(Path(tmp) / "config.json", {
+            "portStart": "64342",  # a string, not an integer
+            "portCount": 2.5,  # not an integer
+            "readTimeout": "60",  # a string, not a number
+            "writeTimeout": "none",  # "none" is the environment spelling; the file wants null
+            "host": 127,  # not a string
+            "debug": "yes",  # not a boolean
+            "connectTimeout": 0,  # must be greater than 0
+            "ports": 10,  # unknown key (typo of portStart)
+            "poolTimeout": 4,  # valid, next to the invalid ones
+        })
+        with settings_from(config, **NO_ENV) as problems:
+            text = "\n".join(problems)
+            assert router._PORT_START == 64342, "an invalid value falls back to the default"
+            assert router._PORT_COUNT == 10, router._PORT_COUNT
+            assert router._READ_TIMEOUT_SECONDS == 60.0, router._READ_TIMEOUT_SECONDS
+            assert router._WRITE_TIMEOUT_SECONDS == 10.0, router._WRITE_TIMEOUT_SECONDS
+            assert router._HOST == "127.0.0.1" and router._DEBUG is False
+            assert router._CONNECT_TIMEOUT_SECONDS == 1.5
+            assert router._POOL_TIMEOUT_SECONDS == 4.0, "valid keys still apply"
+            for key in ("portStart", "portCount", "readTimeout", "writeTimeout", "host",
+                        "debug", "connectTimeout", "ports"):
+                assert f"'{key}'" in text, f"no problem reported for {key}:\n{text}"
+            assert "not recognised" in text, text
+            print(f"  {P} {len(problems)} problems reported; invalid keys used their defaults")
+
+        write_config(config, {"portCount": 0})  # nothing would ever be probed
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "at least 1" in problems[0], problems
+            assert router._PORT_COUNT == 10, router._PORT_COUNT
+            print(f"  {P} portCount below 1 is a problem, not an empty port range")
+
+        config.write_text("{not json", encoding="utf-8")
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "not valid JSON" in problems[0], problems
+            assert router._PORT_START == 64342 and router._POOL_TIMEOUT_SECONDS == 5.0
+            print(f"  {P} malformed JSON: file ignored, one problem reported")
+
+        write_config(config, [1, 2, 3])
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "JSON object" in problems[0], problems
+            print(f"  {P} JSON that is not an object: file ignored, one problem reported")
+
+    missing = Path(tempfile.gettempdir()) / "__no_such_dir__" / "config.json"
+    with settings_from(missing, **NO_ENV) as problems:
+        assert problems == [], problems
+        print(f"  {P} a missing file is not a problem\n")
+
+
+# ── T35: log settings can come from the config file ──────────────────────────
+def t35_log_settings_from_config_file():
+    print("T35: log file and debug level can come from the config file")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "from-config" / "router.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "logFile": str(log_file),
+            "debug": True,
+        })
+        with settings_from(config, **NO_ENV):
+            handlers = router._make_log_handlers()
+            try:
+                assert log_file.exists(), "FileHandler should honour logFile from the file"
+                assert handlers[0].level == logging.DEBUG, "debug: true lowers stderr to DEBUG"
+                print(f"  {P} logFile from the file creates the log; debug lowers stderr to DEBUG")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+        # The default log file follows the cache file's directory.
+        cache = Path(tmp) / "elsewhere" / "routes.json"
+        write_config(config, {"cachePath": str(cache)})
+        with settings_from(config, **NO_ENV):
+            assert router._LOG_FILE == str(cache.parent / "router.log"), router._LOG_FILE
+            print(f"  {P} default log file sits next to a relocated cache file")
+
+        # The environment still has the last word, in both directions.
+        env = NO_ENV | {"JBMCP_LOG_FILE": str(Path(tmp) / "from-env.log"), "JBMCP_DEBUG": "0"}
+        with settings_from(config, **env):
+            handlers = router._make_log_handlers()
+            try:
+                assert [type(h).__name__ for h in handlers] == ["StreamHandler", "FileHandler"]
+                assert handlers[1].baseFilename == str(Path(tmp) / "from-env.log")
+                assert handlers[0].level == logging.DEBUG, "JBMCP_DEBUG=0 is still 'on'"
+                print(f"  {P} JBMCP_LOG_FILE overrides the file's logFile; JBMCP_DEBUG=0 still enables debug")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+        write_config(config, {"logFile": "", "debug": False})
+        with settings_from(config, **NO_ENV):
+            handlers = router._make_log_handlers()
+            try:
+                assert len(handlers) == 1, "logFile '' disables file logging"
+                assert handlers[0].level == logging.WARNING
+                print(f"  {P} logFile '' disables file logging; stderr stays at WARNING\n")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+
+# ── T36: an invalid environment variable still stops startup ─────────────────
+def t36_bad_environment_variable_still_raises():
+    print("T36: an invalid environment variable still stops startup")
+    config = _NO_CONFIG
+    for name, value in (
+        ("JBMCP_PORT_START", "abc"),
+        ("JBMCP_PORT_START", ""),
+        ("JBMCP_PORT_COUNT", "2.5"),
+        ("JBMCP_PORT_COUNT", "0"),
+        ("JBMCP_PORT_COUNT", "-1"),
+        ("JBMCP_READ_TIMEOUT", "xyz"),
+        ("JBMCP_CONNECT_TIMEOUT", "0"),
+    ):
+        env = dict(NO_ENV)
+        env[name] = value
+        try:
+            with settings_from(config, **env):
+                raise AssertionError(f"{name}={value!r} should have raised ValueError")
+        except ValueError as e:
+            assert name in str(e), f"{name}={value!r}: {e}"
+            print(f"  {P} {name}={value!r} -> ValueError naming the variable")
+    print()
+
+
+# ── T37: JBMCP_CONFIG selects the config file ────────────────────────────────
+def t37_config_path_from_env():
+    print("T37: JBMCP_CONFIG selects the config file path")
+
+    def config_path_in(env):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("JBMCP_")}
+        clean.update(env)
+        out = subprocess.run(
+            [sys.executable, "-c", "import router; print(router._CONFIG_PATH)"],
+            cwd=Path(__file__).parent,
+            env=clean,
+            capture_output=True,
+            text=True,
+        )
+        assert out.returncode == 0, out.stderr[-500:]
+        return Path(out.stdout.strip())
+
+    assert config_path_in({"JBMCP_CONFIG": "/tmp/wherever/router.json"}) == Path(
+        "/tmp/wherever/router.json"
+    )
+    assert config_path_in({}) == Path.home() / ".jetbrains-mcp-router" / "config.json"
+    print(f"  {P} JBMCP_CONFIG honoured; default is ~/.jetbrains-mcp-router/config.json\n")
+
+
+# ── T38: main() reads the config before logging starts, then reports problems ─
+def t38_main_reports_config_problems():
+    print("T38: main() reads the config before logging starts, then reports problems")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "router.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "logFile": str(log_file),
+            "portStart": "oops",
+        })
+        seen = {}
+
+        def fake_basic_config(**kwargs):
+            # By the time logging is set up, the file must already have been read.
+            seen["log_file"] = router._LOG_FILE
+            seen["handlers"] = [type(h).__name__ for h in kwargs["handlers"]]
+            for handler in kwargs["handlers"]:
+                handler.close()
+
+        with (
+            settings_from(config, **NO_ENV),
+            patch.object(router, "_CONFIG_PATH", config),
+            patch.object(router.asyncio, "run", side_effect=lambda coro: coro.close()),
+            patch.object(router.logging, "basicConfig", side_effect=fake_basic_config),
+            patch.object(router.log, "warning") as warn,
+        ):
+            router.main()
+
+        assert seen["log_file"] == str(log_file), seen
+        assert seen["handlers"] == ["StreamHandler", "FileHandler"], seen
+        # main() logs each problem as log.warning("%s", problem): the text is the 2nd argument.
+        reported = [call.args[1] for call in warn.call_args_list if call.args[0] == "%s"]
+        assert len(reported) == 1 and "'portStart'" in reported[0], reported
+        print(f"  {P} logging started with the file's logFile; its problem was logged")
+        print(f"  {P} reported once, after logging was ready\n")
 
 
 # ── T4: _post RemoteProtocolError → retry once, succeed ──────────────────────
@@ -505,22 +832,104 @@ async def t15_tool_list_records_timeout_semantics():
         "type": "object",
         "properties": {"timeout": {"type": "integer", "description": "Timeout in milliseconds"}},
     }
-    result = {"tools": [{"name": "execute_run_configuration", "inputSchema": tool_schema}]}
-    seq = [*init_seq(), make_json_resp(result)]
-    mock, _ = make_mock(seq)
-    router._http = mock
+    plain_schema = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
+
+    async def listed(*tools):
+        """The list the router makes of an IDE's ``tools/list`` that holds ``tools``."""
+        reset()
+        mock, _ = make_mock([*init_seq(), make_json_resp({"tools": list(tools)})])
+        router._http = mock
+        return await router.handle_list_tools()
+
+    def as_sent(tool):
+        """What a tool becomes on the wire, fields that are unset left out."""
+        return tool.model_dump(mode="json", by_alias=True, exclude_none=True)
 
     try:
-        tools = await router.handle_list_tools()
+        tools = await listed({"name": "execute_run_configuration", "inputSchema": tool_schema})
         assert "execute_run_configuration" in router._millisecond_timeout_tools
         assert "execute_run_configuration" not in router._ambiguous_timeout_tools
         assert tools[0].inputSchema == tool_schema
         assert list(tools[0].inputSchema["properties"]) == ["timeout"]
-        print(f"  {P} records millisecond timeout and leaves IDE schema unchanged\n")
+        print(f"  {P} records millisecond timeout and leaves IDE schema unchanged")
+
+        # A definition reaches the client as the IDE gave it, not cut down to three
+        # fields: without annotations a client cannot tell which tools it may run in
+        # parallel.
+        definition = {
+            "name": "get_symbol_info",
+            "description": "Symbol info at a position",
+            "inputSchema": plain_schema,
+            "title": "Symbol Info",
+            "annotations": {
+                "title": "Look up a symbol",
+                "readOnlyHint": True,
+                "idempotentHint": True,
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {"symbol": {"type": "string"}},
+                "required": ["symbol"],
+            },
+            "_meta": {"origin": "test"},
+        }
+        tools = await listed(definition, {**definition, "name": "search_symbol"})
+        assert [tool.name for tool in tools] == ["get_symbol_info", "search_symbol"]
+        assert as_sent(tools[0]) == definition, as_sent(tools[0])
+        print(f"  {P} passes a tool's definition on with annotations and outputSchema")
+
+        # The same through the SDK's handler, which is what answers the client. It
+        # asks the router for the list afresh, so the IDE is asked again.
+        reset()
+        mock, _ = make_mock([*init_seq(), make_json_resp({"tools": [definition]})])
+        router._http = mock
+        response = await router.server.request_handlers[types.ListToolsRequest](
+            types.ListToolsRequest(method="tools/list")
+        )
+        assert [as_sent(tool) for tool in response.root.tools] == [definition]
+        print(f"  {P} the list the SDK returns keeps those fields too")
+
+        # What upstream has always done for a tool that comes without a schema.
+        tools = await listed({"name": "bare_tool"})
+        assert as_sent(tools[0]) == {
+            "name": "bare_tool",
+            "description": "",
+            "inputSchema": {"type": "object", "properties": {}},
+        }, as_sent(tools[0])
+        print(f"  {P} a tool without an inputSchema still gets an empty one")
+
+        # A field the router cannot read must not cost the whole tool, whichever
+        # field it is: the tool goes on with name, description and inputSchema.
+        untoward = "Its annotations are not the hints the protocol defines"
+        for broken, description in (
+            (
+                {
+                    "name": "odd_tool",
+                    "description": untoward,
+                    "inputSchema": plain_schema,
+                    "annotations": "read-only",
+                    "outputSchema": "not a schema",
+                },
+                untoward,
+            ),
+            ({"name": "odd_tool", "description": 7, "inputSchema": plain_schema}, ""),
+        ):
+            with patch.object(router.log, "warning") as warned:
+                tools = await listed(broken)
+            assert as_sent(tools[0]) == {
+                "name": "odd_tool",
+                "description": description,
+                "inputSchema": plain_schema,
+            }, as_sent(tools[0])
+            assert warned.call_count == 1 and "odd_tool" in warned.call_args.args[1], (
+                warned.call_args_list
+            )
+        print(f"  {P} a definition that does not read as a tool is cut down to three fields")
     finally:
         router._PORT_START = old_start
         router._PORT_COUNT = old_count
         reset()
+    print()
 
 
 # ── T16: existing tool timeout drives router read timeout ───────────────────
@@ -629,12 +1038,344 @@ async def t18_zero_tool_timeout():
         reset()
 
 
+# Call helper: route one call to a stubbed IDE that replies with ``ide_result``.
+async def routed_call(ide_result, args=None):
+    url = "http://127.0.0.1:9965/stream"
+    router._session_ids[url] = "s1"
+    old_route = router._route
+
+    async def fake_route(_project_path):
+        return url
+
+    async def smart_post(target_url, **kw):
+        return make_json_resp(ide_result, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+    router._route = fake_route
+
+    try:
+        return await router.handle_call_tool(
+            "some_tool", args or {"projectPath": _fake_path("project_a")}
+        )
+    finally:
+        router._route = old_route
+
+
+# ── T20: IDE isError=true reaches the client as isError=true ──────────────────
+async def t20_iserror_passthrough():
+    print("T20: IDE isError=true reaches the client as isError=true")
+    reset()
+    error_text = "Tool `no_such_tool` not found"
+    result = await routed_call({"isError": True, "content": [{"type": "text", "text": error_text}]})
+    assert isinstance(result, types.CallToolResult), type(result)
+    assert result.isError is True, "IDE error must not be reported as success"
+    assert result.content[0].text == error_text
+    print(f"  {P} isError=True forwarded together with the IDE's error text")
+
+    result = await routed_call({"content": [{"type": "text", "text": "ok"}]})
+    assert result.isError is False
+    assert result.structuredContent is None
+    print(f"  {P} result without isError / structuredContent stays a plain success\n")
+
+
+# ── T21: structuredContent passed through unchanged ───────────────────────────
+async def t21_structured_content_passthrough():
+    print("T21: structuredContent passed through unchanged")
+    reset()
+    structured = {"projects": [{"path": _fake_path("project_a")}]}
+    result = await routed_call({
+        "content": [{"type": "text", "text": json.dumps(structured)}],
+        "structuredContent": structured,
+    })
+    assert result.structuredContent == structured
+    assert json.loads(result.content[0].text) == structured
+    print(f"  {P} structuredContent returned as-is next to the untouched text block\n")
+
+
+# ── T22: resource content blocks become EmbeddedResource ─────────────────────
+async def t22_embedded_resource_block():
+    print("T22: resource content blocks become EmbeddedResource")
+    reset()
+    blob = {"uri": "file:///path/to/report.txt", "mimeType": "text/plain", "text": "hello"}
+    result = await routed_call({
+        "content": [
+            {"type": "text", "text": "see attached"},
+            {"type": "resource", "resource": blob},
+        ],
+    })
+    assert result.content == [
+        types.TextContent(type="text", text="see attached"),
+        types.EmbeddedResource(type="resource", resource=blob),
+    ]
+    assert isinstance(result.content[1], types.EmbeddedResource)
+    print(f"  {P} text + resource blocks both kept as typed content, in order\n")
+
+
+# ── T23: unrecognised content blocks keep the raw-JSON fallback ──────────────
+async def t23_unknown_block_falls_back_to_json():
+    print("T23: unrecognised content blocks keep the raw-JSON fallback")
+    reset()
+    ide_result = {"content": [{"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]}
+    result = await routed_call(ide_result)
+    assert len(result.content) == 1 and result.content[0].type == "text"
+    assert json.loads(result.content[0].text) == ide_result
+    print(f"  {P} unknown block type wrapped as JSON text instead of dropped\n")
+
+
+# ── T24: SDK-wrapped handler delivers isError and structuredContent ───────────
+async def t24_sdk_handler_reports_iserror():
+    print("T24: SDK-wrapped handler delivers isError and structuredContent")
+    reset()
+    old_start = router._PORT_START
+    old_count = router._PORT_COUNT
+    router._PORT_START = 9964
+    router._PORT_COUNT = 1
+    tool_schema = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
+    ide_result = {
+        "isError": True,
+        "content": [{"type": "text", "text": "Tool `missing_tool` not found"}],
+    }
+
+    async def smart_post(target_url, **kw):
+        rpc = kw["json"]
+        if rpc["method"] == "tools/list":
+            return make_json_resp(
+                {"tools": [{"name": "missing_tool", "inputSchema": tool_schema}]},
+                url=target_url,
+            )
+        if rpc["method"] == "tools/call" and rpc["params"]["name"] == "get_repositories":
+            return make_json_resp(
+                {"isError": False, "structuredContent": {"roots": []}}, url=target_url
+            )
+        # initialize / notifications/initialized / the forwarded tool call
+        return make_json_resp(ide_result, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+
+    try:
+        handler = router.server.request_handlers[types.CallToolRequest]
+        response = await handler(
+            types.CallToolRequest(
+                method="tools/call",
+                params=types.CallToolRequestParams(
+                    name="missing_tool",
+                    arguments={"projectPath": _fake_path("project_a")},
+                ),
+            )
+        )
+        assert response.root.isError is True, "client must see the IDE failure"
+        assert response.root.content[0].text == "Tool `missing_tool` not found"
+        print(f"  {P} CallToolRequest answered with isError=True and the IDE's text\n")
+    finally:
+        router._PORT_START = old_start
+        router._PORT_COUNT = old_count
+        reset()
+
+
+# Deny-tools helper. What one IDE offers; the middle and the last are real tool names.
+IDE_TOOLS = [
+    {"name": "get_file_text_by_path", "inputSchema": {"type": "object"}},
+    {"name": "execute_tool", "inputSchema": {"type": "object"}},
+    {"name": "get_repositories", "inputSchema": {"type": "object"}},
+]
+
+
+def deny_config(tmp, *names):
+    """A config file that denies ``names`` and keeps the route cache inside ``tmp``.
+
+    The cache path goes into the config on purpose: a test that routes would otherwise
+    write whatever cache file the settings name, which is the real one when no
+    JBMCP_CACHE is set.
+    """
+    return write_config(
+        Path(tmp) / "config.json",
+        {"denyTools": list(names), "cachePath": str(Path(tmp) / "cache.json")},
+    )
+
+
+@contextmanager
+def stub_ide(tools):
+    """A single IDE on port 9963 that offers ``tools`` and owns whatever project is asked.
+
+    Yields the mocked HTTP client, which records every request the router sends. Enter
+    it after ``settings_from``, which reloads the settings and with them the port range.
+    """
+    old_start, old_count = router._PORT_START, router._PORT_COUNT
+    router._PORT_START, router._PORT_COUNT = 9963, 1
+    reset()
+    router._session_ids["http://127.0.0.1:9963/stream"] = "s1"  # no handshake needed
+
+    async def smart_post(target_url, **kw):
+        rpc = kw["json"]
+        if rpc["method"] == "tools/list":
+            return make_json_resp({"tools": tools}, url=target_url)
+        if rpc["params"].get("name") == "get_repositories":
+            return make_json_resp(
+                {"isError": False, "structuredContent": {"roots": []}}, url=target_url
+            )
+        return make_json_resp({"content": [{"type": "text", "text": "ok"}]}, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+    try:
+        yield mock
+    finally:
+        router._PORT_START, router._PORT_COUNT = old_start, old_count
+        reset()
+
+
+# ── T53: denyTools is read from the config file or the environment ───────────
+def t53_deny_tools_setting():
+    print("T53: denyTools is read from the config file or JBMCP_DENY_TOOLS")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "config.json"
+
+        with settings_from(_NO_CONFIG, **NO_ENV):
+            assert router._DENY_TOOLS == frozenset(), router._DENY_TOOLS
+            print(f"  {P} off by default: nothing is kept from the client")
+
+        write_config(config, {"denyTools": ["execute_tool", "run_configuration", "execute_tool"]})
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
+            assert router._DENY_TOOLS == frozenset({"execute_tool", "run_configuration"})
+            print(f"  {P} config file: a list of names; duplicates collapse")
+
+        write_config(config, {"denyTools": []})
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [] and router._DENY_TOOLS == frozenset()
+            print(f"  {P} an empty list keeps nothing back, like the default")
+
+        write_config(config, {"denyTools": ["run_configuration"]})
+        with settings_from(
+            config, **(NO_ENV | {"JBMCP_DENY_TOOLS": "execute_tool, get_repositories ,"})
+        ):
+            assert router._DENY_TOOLS == frozenset({"execute_tool", "get_repositories"})
+            print(f"  {P} JBMCP_DENY_TOOLS: comma-separated, and it overrides the file")
+
+        for bad in ("execute_tool", {"name": "execute_tool"}, ["execute_tool", ""], ["x", 7]):
+            write_config(config, {"denyTools": bad})
+            with settings_from(config, **NO_ENV) as problems:
+                assert router._DENY_TOOLS == frozenset(), (bad, router._DENY_TOOLS)
+                assert len(problems) == 1 and "'denyTools'" in problems[0], (bad, problems)
+                print(f"  {P} denyTools={bad!r}: reported and ignored, nothing kept back")
+    print()
+
+
+# ── T54: denied tools are left out of the tool list ──────────────────────────
+async def t54_denied_tools_are_left_out_of_the_list():
+    print("T54: denied tools are left out of the tool list")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert names == ["get_file_text_by_path", "get_repositories"], names
+            probed = {call.args[0] for call in mock.post.call_args_list}
+            assert probed == {"http://127.0.0.1:9963/stream"}, probed
+            print(f"  {P} execute_tool is gone; the other two are still offered")
+
+        with settings_from(_NO_CONFIG, **NO_ENV), stub_ide(IDE_TOOLS):
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert names == [tool["name"] for tool in IDE_TOOLS], names
+            print(f"  {P} without denyTools, the same IDE's list comes through complete\n")
+
+
+# ── T55: a call to a denied tool is refused before any routing ───────────────
+async def t55_denied_tool_call_is_refused_without_routing():
+    print("T55: a call to a denied tool is refused before any routing")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            result = await router.handle_call_tool(
+                "execute_tool", {"projectPath": _fake_path("project_a"), "command": "make"}
+            )
+            assert isinstance(result, types.CallToolResult), type(result)
+            assert result.isError is True, "the client must see the refusal as an error"
+            assert "execute_tool" in result.content[0].text, result.content[0].text
+            assert "denyTools" in result.content[0].text, result.content[0].text
+            assert not mock.post.called, "a refused call must not reach an IDE or probe"
+            assert not router._route_cache, "a refused call must not route or cache anything"
+            print(f"  {P} isError=True naming the tool and the setting")
+            print(f"  {P} no HTTP request sent: nothing probed, nothing routed\n")
+
+
+# ── T56: routing still works when the probing tool itself is denied ───────────
+async def t56_probes_survive_denying_the_probe_tool():
+    print("T56: routing still works when the probing tool itself is denied")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "get_repositories")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS):
+            project = _fake_path("project_a")
+            # Discovery asks the IDE through get_repositories; that must keep working.
+            url = await router._route(project)
+            assert url == "http://127.0.0.1:9963/stream", url
+            assert router._norm(project) in router._route_cache
+
+            result = await router.handle_call_tool("get_file_text_by_path", {"projectPath": project})
+            assert result.isError is False and result.content[0].text == "ok"
+
+            refused = await router.handle_call_tool("get_repositories", {"projectPath": project})
+            assert refused.isError is True, "the client still cannot call it"
+            names = [tool.name for tool in await router.handle_list_tools()]
+            assert "get_repositories" not in names, names
+            print(f"  {P} the router's own probes are not subject to denyTools")
+            print(f"  {P} other tools route as usual; the client cannot call the probe tool\n")
+
+
+# ── T57: through the SDK, a denied tool is neither listed nor callable ────────
+async def t57_sdk_handler_refuses_denied_tool():
+    print("T57: through the SDK, a denied tool is neither listed nor callable")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = deny_config(tmp, "execute_tool")
+        with settings_from(config, **NO_ENV), stub_ide(IDE_TOOLS) as mock:
+            list_handler = router.server.request_handlers[types.ListToolsRequest]
+            call_handler = router.server.request_handlers[types.CallToolRequest]
+
+            listed = await list_handler(types.ListToolsRequest(method="tools/list"))
+            assert [tool.name for tool in listed.root.tools] == [
+                "get_file_text_by_path",
+                "get_repositories",
+            ]
+
+            response = await call_handler(
+                types.CallToolRequest(
+                    method="tools/call",
+                    params=types.CallToolRequestParams(
+                        name="execute_tool",
+                        arguments={"projectPath": _fake_path("project_a")},
+                    ),
+                )
+            )
+            assert response.root.isError is True, "the client must see the refusal as an error"
+            assert "execute_tool" in response.root.content[0].text
+
+            forwarded = [
+                call.kwargs["json"]["params"]["name"]
+                for call in mock.post.call_args_list
+                if call.kwargs["json"]["method"] == "tools/call"
+            ]
+            assert forwarded == [], f"tools/call requests reached the IDE: {forwarded}"
+            print(f"  {P} tools/list leaves it out; tools/call answers isError=True")
+            print(f"  {P} no tools/call for the denied tool reaches any IDE\n")
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
     t2_norm()
     t3_cache()
     t13_log_file_parent_created()
+    t32_no_config_file_is_environment_only()
+    t33_config_file_and_env_priority()
+    t34_config_file_problems_are_reported_not_fatal()
+    t35_log_settings_from_config_file()
+    t36_bad_environment_variable_still_raises()
+    t37_config_path_from_env()
+    t38_main_reports_config_problems()
     await t4_stale_retry()
     await t5_404_retry()
     await t6_no_infinite_retry()
@@ -650,8 +1391,18 @@ async def run():
     await t16_tool_timeout_drives_router_timeout()
     await t17_ambiguous_timeout_uses_default()
     await t18_zero_tool_timeout()
+    await t20_iserror_passthrough()
+    await t21_structured_content_passthrough()
+    await t22_embedded_resource_block()
+    await t23_unknown_block_falls_back_to_json()
+    await t24_sdk_handler_reports_iserror()
+    t53_deny_tools_setting()
+    await t54_denied_tools_are_left_out_of_the_list()
+    await t55_denied_tool_call_is_refused_without_routing()
+    await t56_probes_survive_denying_the_probe_tool()
+    await t57_sdk_handler_refuses_denied_tool()
     print("=" * 55)
-    print("All 19 tests PASSED \u2705")
+    print("All 36 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())

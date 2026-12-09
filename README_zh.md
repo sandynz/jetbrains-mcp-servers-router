@@ -75,20 +75,56 @@ tool_timeout_sec = 600
 
 ## 环境变量
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `JBMCP_PORT_START` | `64342` | 探测起始端口 |
-| `JBMCP_PORT_COUNT` | `10` | 连续探测的端口数量 |
-| `JBMCP_HOST` | `127.0.0.1` | IDE 主机地址 |
-| `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
-| `JBMCP_DEFAULT_PROJECT` | — | CWD 未知时的兜底项目路径 |
-| `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP 连接超时时间，单位秒 |
-| `JBMCP_READ_TIMEOUT` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
-| `JBMCP_WRITE_TIMEOUT` | `10` | HTTP 写入超时时间，单位秒 |
-| `JBMCP_POOL_TIMEOUT` | `5` | HTTP 连接池超时时间，单位秒 |
-| `JBMCP_TIMEOUT_GRACE` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
-| `JBMCP_DEBUG` | — | 设为 `1` 开启 debug 日志 |
-| `JBMCP_LOG_FILE` | — | 可选日志文件路径（同时写入 stderr 和文件） |
+| 变量 | 配置键 | 默认值 | 说明 |
+|------|--------|--------|------|
+| `JBMCP_PORT_START` | `portStart` | `64342` | 探测起始端口 |
+| `JBMCP_PORT_COUNT` | `portCount` | `10` | 连续探测的端口数量（至少为 1） |
+| `JBMCP_HOST` | `host` | `127.0.0.1` | IDE 主机地址 |
+| `JBMCP_CACHE` | `cachePath` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
+| `JBMCP_DEFAULT_PROJECT` | `defaultProject` | — | CWD 未知时的兜底项目路径 |
+| `JBMCP_CONNECT_TIMEOUT` | `connectTimeout` | `1.5` | HTTP 连接超时时间，单位秒 |
+| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
+| `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP 写入超时时间，单位秒 |
+| `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP 连接池超时时间，单位秒 |
+| `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
+| `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
+| `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
+| `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
+| `JBMCP_DENY_TOOLS` | `denyTools` | 无 | 路由器不对客户端开放的工具名，逗号分隔；见[工具排除](#工具排除) |
+
+## 配置文件
+
+同样的设置也可以写在一个 JSON 文件里，让配置跟着路由器走，而不用复制到每个 coding agent 的环境变量中。除非 `JBMCP_CONFIG` 另有指定，文件位于 `~/.jetbrains-mcp-router/config.json`：
+
+```json
+{
+  "portStart": 64342,
+  "portCount": 10,
+  "readTimeout": 120,
+  "logFile": "/path/to/router.log"
+}
+```
+
+- **优先级**：环境变量 → 配置文件 → 内置默认值。已设置的环境变量始终优先于配置文件，因此它仍是临时覆盖单个设置的快捷方式。没有配置文件时，路由器的行为与只有环境变量时完全一致。
+- **类型**：文件是 JSON，每个值都必须使用与上面示例相同的 JSON 类型，而不是环境变量里的文本写法。`"portStart": "64342"` 会被拒绝；可以禁用的设置，在配置文件里写 `null`，对应环境变量里的 `none`（如 `"readTimeout": null`）。
+- **写错只告警、不中断**：未知键或无效值会记录一条 warning，该设置回落到默认值；整个文件不是合法的 JSON 对象时，文件被忽略。这些 warning 在启动时输出一次，写入 stderr 和日志文件。无效的**环境变量**仍会和以前一样让路由器启动失败。
+- **路径**按原样使用，不展开 `~`，与环境变量的行为一致。
+
+## 工具排除
+
+有些 JetBrains 工具最好别交到 agent 手里，比如 `execute_tool` 会在 IDE 里执行终端命令和运行配置。`denyTools` 在路由器这一侧把指定工具去掉，经路由器接入的任何 agent 都用不了它们：
+
+```json
+{
+  "denyTools": ["execute_tool"]
+}
+```
+
+被排除的工具对客户端来说两个方向都不存在：工具列表里没有它，硬要调用会得到一个报错（`isError: true`），说明它已被排除。拒绝发生在任何路由之前，所以这种调用既到不了 IDE，也不会让路由器去找 IDE。
+
+这份列表只作用于客户端看得到、调得到的东西。路由器自己发给 IDE 的请求不受影响——它靠 `get_repositories` 判断哪个 IDE 打开了项目——所以即使把 `get_repositories` 列进去，路由也照常工作。
+
+不配置就不排除任何工具；用环境变量时工具名以逗号分隔（`JBMCP_DENY_TOOLS=execute_tool,another_tool`）。
 
 ## Router Timeout
 
@@ -109,6 +145,7 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 1. **首次调用某项目** — 并发探测所有候选端口，对每个响应的 IDE 调用 `get_repositories`，匹配归一化后的项目路径，结果写入缓存。
 2. **后续调用** — 优先查缓存。若缓存中的 IDE 已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
 3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。
+4. **工具结果** — IDE 返回的 `isError` 标志和 `structuredContent` 原样透传，IDE 侧的失败（工具不存在、`projectPath` 被拒绝）会以调用失败的形式到达 agent，而不是"成功 + 错误文本"。`text`、`image`、`resource` 内容块按原类型转发，其余类型整体包装为 JSON 文本块。
 
 ## 缓存说明
 
