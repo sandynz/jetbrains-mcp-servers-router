@@ -265,6 +265,37 @@ def _tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
+def _tool_from_ide(data: dict[str, Any]) -> types.Tool:
+    """The ``Tool`` for one entry of an IDE's ``tools/list``, passed on as it came.
+
+    A tool definition is more than name, description and inputSchema. ``annotations``
+    carry the hints by which a client tells the tools it may run in parallel and how
+    risky they are, ``outputSchema`` what a tool returns, and the protocol allows a few
+    more fields. They are all kept, so that the client sees what it would with a direct
+    connection to the IDE. One definition that does not read as a tool as a whole is
+    passed on reduced to the three fields every tool has, rather than left out.
+    """
+    fields = {
+        **data,
+        "description": data.get("description", ""),
+        "inputSchema": _tool_schema(data.get("inputSchema")),
+    }
+    try:
+        return types.Tool.model_validate(fields)
+    except Exception:  # pydantic's ValidationError; pydantic is mcp's dependency
+        log.warning(
+            "Tool %s has a definition that does not read as a tool as a whole; "
+            "passing on its name, description and inputSchema only",
+            data.get("name"),
+        )
+        description = fields["description"]  # not even a string: nothing to pass on
+        return types.Tool(
+            name=data["name"],
+            description=description if isinstance(description, str) else "",
+            inputSchema=fields["inputSchema"],
+        )
+
+
 async def _initialize(url: str) -> None:
     """Run MCP initialize + initialized handshake; cache session ID if provided."""
     payload = {
@@ -554,15 +585,10 @@ async def handle_list_tools() -> list[types.Tool]:
     )
     for tools in all_results:
         for t in tools:
-            name = t["name"]
-            input_schema = _tool_schema(t.get("inputSchema"))
-            _remember_tool_timeout_semantics(name, input_schema)
-            if name not in seen:
-                seen[name] = types.Tool(
-                    name=name,
-                    description=t.get("description", ""),
-                    inputSchema=input_schema,
-                )
+            tool = _tool_from_ide(t)
+            _remember_tool_timeout_semantics(tool.name, tool.inputSchema)
+            if tool.name not in seen:
+                seen[tool.name] = tool
 
     if not seen:
         raise RuntimeError(
@@ -573,11 +599,46 @@ async def handle_list_tools() -> list[types.Tool]:
     return list(seen.values())
 
 
+def _to_call_tool_result(result: dict[str, Any]) -> types.CallToolResult:
+    """Convert an IDE ``tools/call`` result into the result returned to the client.
+
+    ``isError`` and ``structuredContent`` are passed through unchanged, so an IDE-side
+    failure (unknown tool, rejected ``projectPath``) reaches the client as a failure
+    instead of "success + error text".
+    """
+    items: list[types.TextContent | types.ImageContent | types.EmbeddedResource] = []
+    for item in result.get("content", []):
+        t = item.get("type")
+        if t == "text":
+            items.append(types.TextContent(type="text", text=item["text"]))
+        elif t == "image":
+            items.append(
+                types.ImageContent(
+                    type="image",
+                    data=item["data"],
+                    mimeType=item.get("mimeType", "image/png"),
+                )
+            )
+        elif t == "resource":
+            items.append(
+                types.EmbeddedResource(type="resource", resource=item["resource"])
+            )
+    if not items:
+        # Fallback: wrap entire result as JSON text
+        items.append(types.TextContent(type="text", text=json.dumps(result)))
+    structured = result.get("structuredContent")
+    return types.CallToolResult(
+        content=items,
+        structuredContent=structured if isinstance(structured, dict) else None,
+        isError=result.get("isError") is True,
+    )
+
+
 @server.call_tool()
 async def handle_call_tool(
     name: str,
     arguments: dict[str, Any] | None,
-) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
+) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
     args = dict(arguments or {})
 
@@ -596,24 +657,7 @@ async def handle_call_tool(
     result = await _post(
         url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
     )
-
-    items: list[types.TextContent | types.ImageContent | types.EmbeddedResource] = []
-    for item in result.get("content", []):
-        t = item.get("type")
-        if t == "text":
-            items.append(types.TextContent(type="text", text=item["text"]))
-        elif t == "image":
-            items.append(
-                types.ImageContent(
-                    type="image",
-                    data=item["data"],
-                    mimeType=item.get("mimeType", "image/png"),
-                )
-            )
-    if not items:
-        # Fallback: wrap entire result as JSON text
-        items.append(types.TextContent(type="text", text=json.dumps(result)))
-    return items
+    return _to_call_tool_result(result)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

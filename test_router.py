@@ -11,9 +11,10 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
+from mcp import types
 
 sys.path.insert(0, str(Path(__file__).parent))
 import router
@@ -505,22 +506,104 @@ async def t15_tool_list_records_timeout_semantics():
         "type": "object",
         "properties": {"timeout": {"type": "integer", "description": "Timeout in milliseconds"}},
     }
-    result = {"tools": [{"name": "execute_run_configuration", "inputSchema": tool_schema}]}
-    seq = [*init_seq(), make_json_resp(result)]
-    mock, _ = make_mock(seq)
-    router._http = mock
+    plain_schema = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
+
+    async def listed(*tools):
+        """The list the router makes of an IDE's ``tools/list`` that holds ``tools``."""
+        reset()
+        mock, _ = make_mock([*init_seq(), make_json_resp({"tools": list(tools)})])
+        router._http = mock
+        return await router.handle_list_tools()
+
+    def as_sent(tool):
+        """What a tool becomes on the wire, fields that are unset left out."""
+        return tool.model_dump(mode="json", by_alias=True, exclude_none=True)
 
     try:
-        tools = await router.handle_list_tools()
+        tools = await listed({"name": "execute_run_configuration", "inputSchema": tool_schema})
         assert "execute_run_configuration" in router._millisecond_timeout_tools
         assert "execute_run_configuration" not in router._ambiguous_timeout_tools
         assert tools[0].inputSchema == tool_schema
         assert list(tools[0].inputSchema["properties"]) == ["timeout"]
-        print(f"  {P} records millisecond timeout and leaves IDE schema unchanged\n")
+        print(f"  {P} records millisecond timeout and leaves IDE schema unchanged")
+
+        # A definition reaches the client as the IDE gave it, not cut down to three
+        # fields: without annotations a client cannot tell which tools it may run in
+        # parallel.
+        definition = {
+            "name": "get_symbol_info",
+            "description": "Symbol info at a position",
+            "inputSchema": plain_schema,
+            "title": "Symbol Info",
+            "annotations": {
+                "title": "Look up a symbol",
+                "readOnlyHint": True,
+                "idempotentHint": True,
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {"symbol": {"type": "string"}},
+                "required": ["symbol"],
+            },
+            "_meta": {"origin": "test"},
+        }
+        tools = await listed(definition, {**definition, "name": "search_symbol"})
+        assert [tool.name for tool in tools] == ["get_symbol_info", "search_symbol"]
+        assert as_sent(tools[0]) == definition, as_sent(tools[0])
+        print(f"  {P} passes a tool's definition on with annotations and outputSchema")
+
+        # The same through the SDK's handler, which is what answers the client. It
+        # asks the router for the list afresh, so the IDE is asked again.
+        reset()
+        mock, _ = make_mock([*init_seq(), make_json_resp({"tools": [definition]})])
+        router._http = mock
+        response = await router.server.request_handlers[types.ListToolsRequest](
+            types.ListToolsRequest(method="tools/list")
+        )
+        assert [as_sent(tool) for tool in response.root.tools] == [definition]
+        print(f"  {P} the list the SDK returns keeps those fields too")
+
+        # What upstream has always done for a tool that comes without a schema.
+        tools = await listed({"name": "bare_tool"})
+        assert as_sent(tools[0]) == {
+            "name": "bare_tool",
+            "description": "",
+            "inputSchema": {"type": "object", "properties": {}},
+        }, as_sent(tools[0])
+        print(f"  {P} a tool without an inputSchema still gets an empty one")
+
+        # A field the router cannot read must not cost the whole tool, whichever
+        # field it is: the tool goes on with name, description and inputSchema.
+        untoward = "Its annotations are not the hints the protocol defines"
+        for broken, description in (
+            (
+                {
+                    "name": "odd_tool",
+                    "description": untoward,
+                    "inputSchema": plain_schema,
+                    "annotations": "read-only",
+                    "outputSchema": "not a schema",
+                },
+                untoward,
+            ),
+            ({"name": "odd_tool", "description": 7, "inputSchema": plain_schema}, ""),
+        ):
+            with patch.object(router.log, "warning") as warned:
+                tools = await listed(broken)
+            assert as_sent(tools[0]) == {
+                "name": "odd_tool",
+                "description": description,
+                "inputSchema": plain_schema,
+            }, as_sent(tools[0])
+            assert warned.call_count == 1 and "odd_tool" in warned.call_args.args[1], (
+                warned.call_args_list
+            )
+        print(f"  {P} a definition that does not read as a tool is cut down to three fields")
     finally:
         router._PORT_START = old_start
         router._PORT_COUNT = old_count
         reset()
+    print()
 
 
 # ── T16: existing tool timeout drives router read timeout ───────────────────
@@ -629,6 +712,144 @@ async def t18_zero_tool_timeout():
         reset()
 
 
+# Call helper: route one call to a stubbed IDE that replies with ``ide_result``.
+async def routed_call(ide_result, args=None):
+    url = "http://127.0.0.1:9965/stream"
+    router._session_ids[url] = "s1"
+    old_route = router._route
+
+    async def fake_route(_project_path):
+        return url
+
+    async def smart_post(target_url, **kw):
+        return make_json_resp(ide_result, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+    router._route = fake_route
+
+    try:
+        return await router.handle_call_tool(
+            "some_tool", args or {"projectPath": _fake_path("project_a")}
+        )
+    finally:
+        router._route = old_route
+
+
+# ── T20: IDE isError=true reaches the client as isError=true ──────────────────
+async def t20_iserror_passthrough():
+    print("T20: IDE isError=true reaches the client as isError=true")
+    reset()
+    error_text = "Tool `no_such_tool` not found"
+    result = await routed_call({"isError": True, "content": [{"type": "text", "text": error_text}]})
+    assert isinstance(result, types.CallToolResult), type(result)
+    assert result.isError is True, "IDE error must not be reported as success"
+    assert result.content[0].text == error_text
+    print(f"  {P} isError=True forwarded together with the IDE's error text")
+
+    result = await routed_call({"content": [{"type": "text", "text": "ok"}]})
+    assert result.isError is False
+    assert result.structuredContent is None
+    print(f"  {P} result without isError / structuredContent stays a plain success\n")
+
+
+# ── T21: structuredContent passed through unchanged ───────────────────────────
+async def t21_structured_content_passthrough():
+    print("T21: structuredContent passed through unchanged")
+    reset()
+    structured = {"projects": [{"path": _fake_path("project_a")}]}
+    result = await routed_call({
+        "content": [{"type": "text", "text": json.dumps(structured)}],
+        "structuredContent": structured,
+    })
+    assert result.structuredContent == structured
+    assert json.loads(result.content[0].text) == structured
+    print(f"  {P} structuredContent returned as-is next to the untouched text block\n")
+
+
+# ── T22: resource content blocks become EmbeddedResource ─────────────────────
+async def t22_embedded_resource_block():
+    print("T22: resource content blocks become EmbeddedResource")
+    reset()
+    blob = {"uri": "file:///path/to/report.txt", "mimeType": "text/plain", "text": "hello"}
+    result = await routed_call({
+        "content": [
+            {"type": "text", "text": "see attached"},
+            {"type": "resource", "resource": blob},
+        ],
+    })
+    assert result.content == [
+        types.TextContent(type="text", text="see attached"),
+        types.EmbeddedResource(type="resource", resource=blob),
+    ]
+    assert isinstance(result.content[1], types.EmbeddedResource)
+    print(f"  {P} text + resource blocks both kept as typed content, in order\n")
+
+
+# ── T23: unrecognised content blocks keep the raw-JSON fallback ──────────────
+async def t23_unknown_block_falls_back_to_json():
+    print("T23: unrecognised content blocks keep the raw-JSON fallback")
+    reset()
+    ide_result = {"content": [{"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]}
+    result = await routed_call(ide_result)
+    assert len(result.content) == 1 and result.content[0].type == "text"
+    assert json.loads(result.content[0].text) == ide_result
+    print(f"  {P} unknown block type wrapped as JSON text instead of dropped\n")
+
+
+# ── T24: SDK-wrapped handler delivers isError and structuredContent ───────────
+async def t24_sdk_handler_reports_iserror():
+    print("T24: SDK-wrapped handler delivers isError and structuredContent")
+    reset()
+    old_start = router._PORT_START
+    old_count = router._PORT_COUNT
+    router._PORT_START = 9964
+    router._PORT_COUNT = 1
+    tool_schema = {"type": "object", "properties": {"projectPath": {"type": "string"}}}
+    ide_result = {
+        "isError": True,
+        "content": [{"type": "text", "text": "Tool `missing_tool` not found"}],
+    }
+
+    async def smart_post(target_url, **kw):
+        rpc = kw["json"]
+        if rpc["method"] == "tools/list":
+            return make_json_resp(
+                {"tools": [{"name": "missing_tool", "inputSchema": tool_schema}]},
+                url=target_url,
+            )
+        if rpc["method"] == "tools/call" and rpc["params"]["name"] == "get_repositories":
+            return make_json_resp(
+                {"isError": False, "structuredContent": {"roots": []}}, url=target_url
+            )
+        # initialize / notifications/initialized / the forwarded tool call
+        return make_json_resp(ide_result, url=target_url)
+
+    mock = AsyncMock()
+    mock.post.side_effect = smart_post
+    router._http = mock
+
+    try:
+        handler = router.server.request_handlers[types.CallToolRequest]
+        response = await handler(
+            types.CallToolRequest(
+                method="tools/call",
+                params=types.CallToolRequestParams(
+                    name="missing_tool",
+                    arguments={"projectPath": _fake_path("project_a")},
+                ),
+            )
+        )
+        assert response.root.isError is True, "client must see the IDE failure"
+        assert response.root.content[0].text == "Tool `missing_tool` not found"
+        print(f"  {P} CallToolRequest answered with isError=True and the IDE's text\n")
+    finally:
+        router._PORT_START = old_start
+        router._PORT_COUNT = old_count
+        reset()
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
@@ -650,8 +871,13 @@ async def run():
     await t16_tool_timeout_drives_router_timeout()
     await t17_ambiguous_timeout_uses_default()
     await t18_zero_tool_timeout()
+    await t20_iserror_passthrough()
+    await t21_structured_content_passthrough()
+    await t22_embedded_resource_block()
+    await t23_unknown_block_falls_back_to_json()
+    await t24_sdk_handler_reports_iserror()
     print("=" * 55)
-    print("All 19 tests PASSED \u2705")
+    print("All 24 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())
