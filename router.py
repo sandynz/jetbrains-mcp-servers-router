@@ -38,10 +38,15 @@ JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.lo
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +54,11 @@ import httpx
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+
+if os.name == "nt":  # each of the two exists on one platform family only
+    import msvcrt
+else:
+    import fcntl
 
 log = logging.getLogger(__name__)
 
@@ -117,26 +127,139 @@ def _norm(p: str) -> str:
 # ── Persistent route cache ────────────────────────────────────────────────────
 
 _route_cache: dict[str, str] = {}  # normalised project path → IDE stream URL
+_LOCK_RETRY_SECONDS = 0.05  # Windows' lock call does not wait, so it is retried
+
+
+def _lock_path() -> Path:
+    return _CACHE_PATH.with_name(_CACHE_PATH.name + ".lock")
+
+
+@contextmanager
+def _exclusive_lock(path: Path) -> Iterator[None]:
+    """Hold a lock on ``path`` that excludes other processes, for the duration of the block.
+
+    Every coding-agent session runs its own router process and all of them share the
+    cache file, so this is what keeps one process's write from clobbering another's.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as handle:
+        if os.name == "nt":
+            # msvcrt.locking() locks from the current position and only tries once, so
+            # seek to the start and retry until the lock is ours. Locking a byte past
+            # the end of the empty lock file is allowed.
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(_LOCK_RETRY_SECONDS)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _read_cache_file() -> dict[str, str]:
+    """The routes held by the cache file, or ``{}`` when there are none to use.
+
+    A damaged file counts as empty: routes are only a shortcut, and anything missing is
+    discovered again when it is next needed.
+    """
+    try:
+        data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.warning("Cache file %s is unreadable (%s); starting it afresh", _CACHE_PATH, exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_cache_file(routes: dict[str, str]) -> None:
+    """Replace the cache file with ``routes`` in one step.
+
+    The routes go to a temporary file next to the cache, which then takes the cache
+    file's place. A reader therefore sees either the old routes or the new ones, never
+    a half-written file.
+    """
+    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:  # a temporary file is private by default; keep the permissions the file had
+        permissions = _CACHE_PATH.stat().st_mode & 0o777
+    except OSError:
+        permissions = 0o644
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=_CACHE_PATH.parent,
+            prefix=f"{_CACHE_PATH.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(routes, handle, indent=2, ensure_ascii=False)
+        temporary.chmod(permissions)
+        os.replace(temporary, _CACHE_PATH)
+    except BaseException:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        raise
 
 
 def _load_cache() -> None:
+    if not _CACHE_PATH.exists():
+        return
+    routes = _read_cache_file()
+    _route_cache.update(routes)
+    log.info("Loaded %d route(s) from %s", len(routes), _CACHE_PATH)
+
+
+def _store_route(project_path: str, url: str | None) -> None:
+    """Remember ``project_path → url``, or forget the route when ``url`` is ``None``.
+
+    Both the in-memory copy and the cache file are updated. The file receives only this
+    one change, merged into whatever it holds at the time: other router processes write
+    to it too, and storing this process's whole in-memory copy would drop routes they
+    added and bring back routes they removed.
+
+    It blocks until the cache lock is free, so code running on the event loop awaits it
+    through :func:`asyncio.to_thread`.
+    """
+    if url is None:
+        _route_cache.pop(project_path, None)
+    else:
+        _route_cache[project_path] = url
     try:
-        if _CACHE_PATH.exists():
-            data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                _route_cache.update(data)
-                log.info("Loaded %d route(s) from %s", len(_route_cache), _CACHE_PATH)
+        with _exclusive_lock(_lock_path()):
+            routes = _read_cache_file()
+            if url is None:
+                routes.pop(project_path, None)
+            else:
+                routes[project_path] = url
+            _write_cache_file(routes)
     except Exception as exc:
-        log.error("Cache load failed: %s", exc)
+        log.error("Cache save failed: %s", exc)
 
 
 def _save_cache() -> None:
+    """Replace the cache file with this process's in-memory routes.
+
+    For callers that hold the complete picture. Routing itself records one route at a
+    time through :func:`_store_route`, which is the form that is safe across processes.
+    """
     try:
-        _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CACHE_PATH.write_text(
-            json.dumps(_route_cache, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with _exclusive_lock(_lock_path()):
+            _write_cache_file(dict(_route_cache))
     except Exception as exc:
         log.error("Cache save failed: %s", exc)
 
@@ -499,9 +622,8 @@ async def _route(project_path: str) -> str:
             "IDE at %s no longer has project %s (port reassigned?); re-discovering",
             url, normalized,
         )
-        del _route_cache[normalized]
         _session_ids.pop(url, None)
-        _save_cache()
+        await asyncio.to_thread(_store_route, normalized, None)
 
     url = await _discover_ide(normalized)
     if url is None:
@@ -510,8 +632,7 @@ async def _route(project_path: str) -> str:
             f"Scanned {_PORT_COUNT} port(s) starting at {_PORT_START}. "
             "Is the IDE running with its built-in MCP server enabled?"
         )
-    _route_cache[normalized] = url
-    _save_cache()
+    await asyncio.to_thread(_store_route, normalized, url)
     return url
 
 

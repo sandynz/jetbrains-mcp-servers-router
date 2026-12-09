@@ -114,6 +114,8 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 
 路由缓存默认存储在 `~/.jetbrains-mcp-router/cache.json`（可用 `JBMCP_CACHE` 覆盖）。格式为归一化项目路径 → IDE URL 的映射。每次使用时会校验缓存有效性，过期条目自动替换。
 
+多个 coding agent 可以同时运行路由器，各自一个进程，它们共用这一个缓存文件。因此进程从不用自己内存里的路由去覆盖整个文件，而是先加锁（同目录下的 `cache.json.lock` 文件），只把本次新学到或忘掉的那一条路由应用到文件当时的内容上，再原子地换入：新内容先写到缓存旁边的临时文件，再由它替换缓存文件。别的进程存下的路由会保留；别的进程已丢弃的路由，不会被仍然记得它的进程带回来。缓存文件损坏时按空处理，在下次变更时重写。等待锁期间，路由器的其他请求不受阻塞。
+
 ## 许可证
 
 [Apache License 2.0](LICENSE)
