@@ -7,11 +7,14 @@
 
 import asyncio
 import json
+import logging
 import os
+import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -157,6 +160,328 @@ def t13_log_file_parent_created():
                 os.environ.pop("JBMCP_LOG_FILE", None)
             else:
                 os.environ["JBMCP_LOG_FILE"] = old
+
+
+# Config-test helpers.
+_NO_CONFIG = Path(__file__).with_name("__no_config_file__.json")  # never exists
+NO_ENV = {  # unset every JBMCP_* variable, so defaults really are defaults
+    "JBMCP_PORT_START": None,
+    "JBMCP_PORT_COUNT": None,
+    "JBMCP_HOST": None,
+    "JBMCP_CACHE": None,
+    "JBMCP_DEFAULT_PROJECT": None,
+    "JBMCP_CONNECT_TIMEOUT": None,
+    "JBMCP_READ_TIMEOUT": None,
+    "JBMCP_WRITE_TIMEOUT": None,
+    "JBMCP_POOL_TIMEOUT": None,
+    "JBMCP_TIMEOUT_GRACE": None,
+    "JBMCP_DEBUG": None,
+    "JBMCP_LOG_FILE": None,
+}
+
+
+@contextmanager
+def env_overrides(**values):
+    """Temporarily set environment variables; a value of None unsets the variable."""
+    saved = {name: os.environ.get(name) for name in values}
+    for name, value in values.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+@contextmanager
+def settings_from(config_path, **env):
+    """Load settings from ``config_path`` under temporary environment variables.
+
+    Yields the reported problems. On exit the settings are reloaded without any config
+    file, which restores the environment-only state the other tests expect.
+    """
+    try:
+        with env_overrides(**env):
+            yield router._load_settings(config_path)
+    finally:
+        router._load_settings(_NO_CONFIG)
+
+
+def write_config(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+# ── T32: no config file is the environment-only behaviour ────────────────────
+def t32_no_config_file_is_environment_only():
+    print("T32: no config file -> environment-only defaults")
+    defaults = {
+        "_PORT_START": 64342,
+        "_PORT_COUNT": 10,
+        "_HOST": "127.0.0.1",
+        "_CACHE_PATH": Path.home() / ".jetbrains-mcp-router" / "cache.json",
+        "_DEFAULT_PROJECT": "",
+        "_CONNECT_TIMEOUT_SECONDS": 1.5,
+        "_READ_TIMEOUT_SECONDS": 60.0,
+        "_WRITE_TIMEOUT_SECONDS": 10.0,
+        "_POOL_TIMEOUT_SECONDS": 5.0,
+        "_TIMEOUT_GRACE_SECONDS": 5.0,
+        "_DEBUG": False,
+    }
+    with settings_from(_NO_CONFIG, **NO_ENV) as problems:
+        assert problems == [], problems
+        for attr, expected in defaults.items():
+            actual = getattr(router, attr)
+            assert actual == expected and type(actual) is type(expected), (
+                f"{attr}: expected {expected!r}, got {actual!r}"
+            )
+        assert router._LOG_FILE == str(Path.home() / ".jetbrains-mcp-router" / "router.log")
+        print(f"  {P} {len(defaults)} settings and the log file at their built-in defaults")
+
+    env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "none"}
+    with settings_from(_NO_CONFIG, **(NO_ENV | env)):
+        assert router._PORT_START == 70000, "environment variables must still apply"
+        assert router._READ_TIMEOUT_SECONDS is None
+        print(f"  {P} environment variables still apply\n")
+
+
+# ── T33: config file applies, environment variables take priority ────────────
+def t33_config_file_and_env_priority():
+    print("T33: config file applies; environment variables take priority over it")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "logs" / "r.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "portStart": 64000,
+            "portCount": 2,
+            "host": "localhost",
+            "cachePath": str(Path(tmp) / "routes.json"),
+            "defaultProject": _fake_path("from_config"),
+            "connectTimeout": 2.5,
+            "readTimeout": None,  # null = no read timeout, like "none" in the environment
+            "writeTimeout": 3,
+            "poolTimeout": 4.5,
+            "timeoutGrace": 0,  # off: never add grace seconds
+            "logFile": str(log_file),
+            "debug": True,
+        })
+        with settings_from(config, **NO_ENV) as problems:
+            assert problems == [], problems
+            assert router._PORT_START == 64000, router._PORT_START
+            assert router._PORT_COUNT == 2, router._PORT_COUNT
+            assert router._HOST == "localhost", router._HOST
+            assert router._CACHE_PATH == Path(tmp) / "routes.json", router._CACHE_PATH
+            assert router._DEFAULT_PROJECT == _fake_path("from_config")
+            assert router._CONNECT_TIMEOUT_SECONDS == 2.5
+            assert router._READ_TIMEOUT_SECONDS is None
+            assert router._WRITE_TIMEOUT_SECONDS == 3.0
+            assert router._POOL_TIMEOUT_SECONDS == 4.5
+            assert router._TIMEOUT_GRACE_SECONDS == 0.0
+            assert router._LOG_FILE == str(log_file)
+            assert router._DEBUG is True
+            print(f"  {P} all 12 config keys applied")
+
+        env = {"JBMCP_PORT_START": "70000", "JBMCP_READ_TIMEOUT": "30"}
+        with settings_from(config, **(NO_ENV | env)):
+            assert router._PORT_START == 70000, "environment must override the file"
+            assert router._READ_TIMEOUT_SECONDS == 30.0, "environment must override the file"
+            assert router._PORT_COUNT == 2, "untouched keys still come from the file"
+            assert router._HOST == "localhost"
+            print(f"  {P} JBMCP_PORT_START / JBMCP_READ_TIMEOUT win over the file")
+            print(f"  {P} keys the environment leaves alone still come from the file\n")
+
+
+# ── T34: config file problems are reported, not fatal ────────────────────────
+def t34_config_file_problems_are_reported_not_fatal():
+    print("T34: config file problems are reported, not fatal")
+    with tempfile.TemporaryDirectory() as tmp:
+        config = write_config(Path(tmp) / "config.json", {
+            "portStart": "64342",  # a string, not an integer
+            "portCount": 2.5,  # not an integer
+            "readTimeout": "60",  # a string, not a number
+            "writeTimeout": "none",  # "none" is the environment spelling; the file wants null
+            "host": 127,  # not a string
+            "debug": "yes",  # not a boolean
+            "connectTimeout": 0,  # must be greater than 0
+            "ports": 10,  # unknown key (typo of portStart)
+            "poolTimeout": 4,  # valid, next to the invalid ones
+        })
+        with settings_from(config, **NO_ENV) as problems:
+            text = "\n".join(problems)
+            assert router._PORT_START == 64342, "an invalid value falls back to the default"
+            assert router._PORT_COUNT == 10, router._PORT_COUNT
+            assert router._READ_TIMEOUT_SECONDS == 60.0, router._READ_TIMEOUT_SECONDS
+            assert router._WRITE_TIMEOUT_SECONDS == 10.0, router._WRITE_TIMEOUT_SECONDS
+            assert router._HOST == "127.0.0.1" and router._DEBUG is False
+            assert router._CONNECT_TIMEOUT_SECONDS == 1.5
+            assert router._POOL_TIMEOUT_SECONDS == 4.0, "valid keys still apply"
+            for key in ("portStart", "portCount", "readTimeout", "writeTimeout", "host",
+                        "debug", "connectTimeout", "ports"):
+                assert f"'{key}'" in text, f"no problem reported for {key}:\n{text}"
+            assert "not recognised" in text, text
+            print(f"  {P} {len(problems)} problems reported; invalid keys used their defaults")
+
+        write_config(config, {"portCount": 0})  # nothing would ever be probed
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "at least 1" in problems[0], problems
+            assert router._PORT_COUNT == 10, router._PORT_COUNT
+            print(f"  {P} portCount below 1 is a problem, not an empty port range")
+
+        config.write_text("{not json", encoding="utf-8")
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "not valid JSON" in problems[0], problems
+            assert router._PORT_START == 64342 and router._POOL_TIMEOUT_SECONDS == 5.0
+            print(f"  {P} malformed JSON: file ignored, one problem reported")
+
+        write_config(config, [1, 2, 3])
+        with settings_from(config, **NO_ENV) as problems:
+            assert len(problems) == 1 and "JSON object" in problems[0], problems
+            print(f"  {P} JSON that is not an object: file ignored, one problem reported")
+
+    missing = Path(tempfile.gettempdir()) / "__no_such_dir__" / "config.json"
+    with settings_from(missing, **NO_ENV) as problems:
+        assert problems == [], problems
+        print(f"  {P} a missing file is not a problem\n")
+
+
+# ── T35: log settings can come from the config file ──────────────────────────
+def t35_log_settings_from_config_file():
+    print("T35: log file and debug level can come from the config file")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "from-config" / "router.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "logFile": str(log_file),
+            "debug": True,
+        })
+        with settings_from(config, **NO_ENV):
+            handlers = router._make_log_handlers()
+            try:
+                assert log_file.exists(), "FileHandler should honour logFile from the file"
+                assert handlers[0].level == logging.DEBUG, "debug: true lowers stderr to DEBUG"
+                print(f"  {P} logFile from the file creates the log; debug lowers stderr to DEBUG")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+        # The default log file follows the cache file's directory.
+        cache = Path(tmp) / "elsewhere" / "routes.json"
+        write_config(config, {"cachePath": str(cache)})
+        with settings_from(config, **NO_ENV):
+            assert router._LOG_FILE == str(cache.parent / "router.log"), router._LOG_FILE
+            print(f"  {P} default log file sits next to a relocated cache file")
+
+        # The environment still has the last word, in both directions.
+        env = NO_ENV | {"JBMCP_LOG_FILE": str(Path(tmp) / "from-env.log"), "JBMCP_DEBUG": "0"}
+        with settings_from(config, **env):
+            handlers = router._make_log_handlers()
+            try:
+                assert [type(h).__name__ for h in handlers] == ["StreamHandler", "FileHandler"]
+                assert handlers[1].baseFilename == str(Path(tmp) / "from-env.log")
+                assert handlers[0].level == logging.DEBUG, "JBMCP_DEBUG=0 is still 'on'"
+                print(f"  {P} JBMCP_LOG_FILE overrides the file's logFile; JBMCP_DEBUG=0 still enables debug")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+        write_config(config, {"logFile": "", "debug": False})
+        with settings_from(config, **NO_ENV):
+            handlers = router._make_log_handlers()
+            try:
+                assert len(handlers) == 1, "logFile '' disables file logging"
+                assert handlers[0].level == logging.WARNING
+                print(f"  {P} logFile '' disables file logging; stderr stays at WARNING\n")
+            finally:
+                for handler in handlers:
+                    handler.close()
+
+
+# ── T36: an invalid environment variable still stops startup ─────────────────
+def t36_bad_environment_variable_still_raises():
+    print("T36: an invalid environment variable still stops startup")
+    config = _NO_CONFIG
+    for name, value in (
+        ("JBMCP_PORT_START", "abc"),
+        ("JBMCP_PORT_START", ""),
+        ("JBMCP_PORT_COUNT", "2.5"),
+        ("JBMCP_PORT_COUNT", "0"),
+        ("JBMCP_PORT_COUNT", "-1"),
+        ("JBMCP_READ_TIMEOUT", "xyz"),
+        ("JBMCP_CONNECT_TIMEOUT", "0"),
+    ):
+        env = dict(NO_ENV)
+        env[name] = value
+        try:
+            with settings_from(config, **env):
+                raise AssertionError(f"{name}={value!r} should have raised ValueError")
+        except ValueError as e:
+            assert name in str(e), f"{name}={value!r}: {e}"
+            print(f"  {P} {name}={value!r} -> ValueError naming the variable")
+    print()
+
+
+# ── T37: JBMCP_CONFIG selects the config file ────────────────────────────────
+def t37_config_path_from_env():
+    print("T37: JBMCP_CONFIG selects the config file path")
+
+    def config_path_in(env):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("JBMCP_")}
+        clean.update(env)
+        out = subprocess.run(
+            [sys.executable, "-c", "import router; print(router._CONFIG_PATH)"],
+            cwd=Path(__file__).parent,
+            env=clean,
+            capture_output=True,
+            text=True,
+        )
+        assert out.returncode == 0, out.stderr[-500:]
+        return Path(out.stdout.strip())
+
+    assert config_path_in({"JBMCP_CONFIG": "/tmp/wherever/router.json"}) == Path(
+        "/tmp/wherever/router.json"
+    )
+    assert config_path_in({}) == Path.home() / ".jetbrains-mcp-router" / "config.json"
+    print(f"  {P} JBMCP_CONFIG honoured; default is ~/.jetbrains-mcp-router/config.json\n")
+
+
+# ── T38: main() reads the config before logging starts, then reports problems ─
+def t38_main_reports_config_problems():
+    print("T38: main() reads the config before logging starts, then reports problems")
+    with tempfile.TemporaryDirectory() as tmp:
+        log_file = Path(tmp) / "router.log"
+        config = write_config(Path(tmp) / "config.json", {
+            "logFile": str(log_file),
+            "portStart": "oops",
+        })
+        seen = {}
+
+        def fake_basic_config(**kwargs):
+            # By the time logging is set up, the file must already have been read.
+            seen["log_file"] = router._LOG_FILE
+            seen["handlers"] = [type(h).__name__ for h in kwargs["handlers"]]
+            for handler in kwargs["handlers"]:
+                handler.close()
+
+        with (
+            settings_from(config, **NO_ENV),
+            patch.object(router, "_CONFIG_PATH", config),
+            patch.object(router.asyncio, "run", side_effect=lambda coro: coro.close()),
+            patch.object(router.logging, "basicConfig", side_effect=fake_basic_config),
+            patch.object(router.log, "warning") as warn,
+        ):
+            router.main()
+
+        assert seen["log_file"] == str(log_file), seen
+        assert seen["handlers"] == ["StreamHandler", "FileHandler"], seen
+        # main() logs each problem as log.warning("%s", problem): the text is the 2nd argument.
+        reported = [call.args[1] for call in warn.call_args_list if call.args[0] == "%s"]
+        assert len(reported) == 1 and "'portStart'" in reported[0], reported
+        print(f"  {P} logging started with the file's logFile; its problem was logged")
+        print(f"  {P} reported once, after logging was ready\n")
 
 
 # ── T4: _post RemoteProtocolError → retry once, succeed ──────────────────────
@@ -635,6 +960,13 @@ async def run():
     t2_norm()
     t3_cache()
     t13_log_file_parent_created()
+    t32_no_config_file_is_environment_only()
+    t33_config_file_and_env_priority()
+    t34_config_file_problems_are_reported_not_fatal()
+    t35_log_settings_from_config_file()
+    t36_bad_environment_variable_still_raises()
+    t37_config_path_from_env()
+    t38_main_reports_config_problems()
     await t4_stale_retry()
     await t5_404_retry()
     await t6_no_infinite_retry()
@@ -651,7 +983,7 @@ async def run():
     await t17_ambiguous_timeout_uses_default()
     await t18_zero_tool_timeout()
     print("=" * 55)
-    print("All 19 tests PASSED \u2705")
+    print("All 26 tests PASSED \u2705")
 
 if __name__ == "__main__":
     asyncio.run(run())

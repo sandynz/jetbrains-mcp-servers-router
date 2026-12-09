@@ -75,20 +75,39 @@ tool_timeout_sec = 600
 
 ## 环境变量
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `JBMCP_PORT_START` | `64342` | 探测起始端口 |
-| `JBMCP_PORT_COUNT` | `10` | 连续探测的端口数量 |
-| `JBMCP_HOST` | `127.0.0.1` | IDE 主机地址 |
-| `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
-| `JBMCP_DEFAULT_PROJECT` | — | CWD 未知时的兜底项目路径 |
-| `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP 连接超时时间，单位秒 |
-| `JBMCP_READ_TIMEOUT` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
-| `JBMCP_WRITE_TIMEOUT` | `10` | HTTP 写入超时时间，单位秒 |
-| `JBMCP_POOL_TIMEOUT` | `5` | HTTP 连接池超时时间，单位秒 |
-| `JBMCP_TIMEOUT_GRACE` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
-| `JBMCP_DEBUG` | — | 设为 `1` 开启 debug 日志 |
-| `JBMCP_LOG_FILE` | — | 可选日志文件路径（同时写入 stderr 和文件） |
+| 变量 | 配置键 | 默认值 | 说明 |
+|------|--------|--------|------|
+| `JBMCP_PORT_START` | `portStart` | `64342` | 探测起始端口 |
+| `JBMCP_PORT_COUNT` | `portCount` | `10` | 连续探测的端口数量（至少为 1） |
+| `JBMCP_HOST` | `host` | `127.0.0.1` | IDE 主机地址 |
+| `JBMCP_CACHE` | `cachePath` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
+| `JBMCP_DEFAULT_PROJECT` | `defaultProject` | — | CWD 未知时的兜底项目路径 |
+| `JBMCP_CONNECT_TIMEOUT` | `connectTimeout` | `1.5` | HTTP 连接超时时间，单位秒 |
+| `JBMCP_READ_TIMEOUT` | `readTimeout` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
+| `JBMCP_WRITE_TIMEOUT` | `writeTimeout` | `10` | HTTP 写入超时时间，单位秒 |
+| `JBMCP_POOL_TIMEOUT` | `poolTimeout` | `5` | HTTP 连接池超时时间，单位秒 |
+| `JBMCP_TIMEOUT_GRACE` | `timeoutGrace` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
+| `JBMCP_DEBUG` | `debug` | `false` | 设为 `1` 开启 debug 日志 |
+| `JBMCP_LOG_FILE` | `logFile` | `~/.jetbrains-mcp-router/router.log` | 日志文件路径（同时写入 stderr 和文件）；设为空字符串可关闭文件日志 |
+| `JBMCP_CONFIG` | — | `~/.jetbrains-mcp-router/config.json` | 配置文件路径 |
+
+## 配置文件
+
+同样的设置也可以写在一个 JSON 文件里，让配置跟着路由器走，而不用复制到每个 coding agent 的环境变量中。除非 `JBMCP_CONFIG` 另有指定，文件位于 `~/.jetbrains-mcp-router/config.json`：
+
+```json
+{
+  "portStart": 64342,
+  "portCount": 10,
+  "readTimeout": 120,
+  "logFile": "/path/to/router.log"
+}
+```
+
+- **优先级**：环境变量 → 配置文件 → 内置默认值。已设置的环境变量始终优先于配置文件，因此它仍是临时覆盖单个设置的快捷方式。没有配置文件时，路由器的行为与只有环境变量时完全一致。
+- **类型**：文件是 JSON，每个值都必须使用与上面示例相同的 JSON 类型，而不是环境变量里的文本写法。`"portStart": "64342"` 会被拒绝；可以禁用的设置，在配置文件里写 `null`，对应环境变量里的 `none`（如 `"readTimeout": null`）。
+- **写错只告警、不中断**：未知键或无效值会记录一条 warning，该设置回落到默认值；整个文件不是合法的 JSON 对象时，文件被忽略。这些 warning 在启动时输出一次，写入 stderr 和日志文件。无效的**环境变量**仍会和以前一样让路由器启动失败。
+- **路径**按原样使用，不展开 `~`，与环境变量的行为一致。
 
 ## Router Timeout
 
