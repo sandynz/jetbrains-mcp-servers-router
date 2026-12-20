@@ -20,6 +20,16 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 ## 解决方案
 
+```mermaid
+flowchart LR
+    A["Claude Code / Codex"] -->|stdio| R["JetBrains MCP Servers Router"]
+    R -->|/work/api| I["IntelliJ IDEA"]
+    R -->|/work/data| P["PyCharm"]
+    R -->|/work/cli| T["RustRover"]
+```
+
+例如，传入 `projectPath=/work/data` 时，路由器只将这次工具调用转发给 PyCharm。
+
 路由器提供**单一 stdio MCP 入口**。每次工具调用时：
 
 1. 解析目标项目路径：`projectPath` 参数 → `JBMCP_DEFAULT_PROJECT` 环境变量 → 当前工作目录（CWD）
@@ -77,11 +87,21 @@ uvx --from . jetbrains-mcp-servers-router
 }
 ```
 
-如果开发过程中额外启动了新的 JetBrains IDE，或者某个 IDE 重启后 MCP 端口发生变化，可以在 coding agent 中执行 `/mcp reload`（或等效操作）刷新 MCP tool 列表。
+### Claude Code
+
+使用 `user` 作用域注册一次，即可在所有项目中使用。在 Claude Code 中输入 `/mcp` 查看连接状态。
+
+```sh
+claude mcp add --transport stdio --scope user jetbrains-mcp -- uvx jetbrains-mcp-servers-router
+```
 
 ### Codex
 
-在 `~/.codex/config.toml` 中将路由器配置为 stdio MCP Server：
+```sh
+codex mcp add jetbrains-mcp -- uvx jetbrains-mcp-servers-router
+```
+
+也可以直接编辑 `~/.codex/config.toml`，按需设置启动和工具调用的超时时间：
 
 ```toml
 [mcp_servers.jetbrains-mcp]
@@ -92,6 +112,8 @@ tool_timeout_sec = 600
 ```
 
 `startup_timeout_sec` 控制 Codex 等待路由器启动、初始化并返回工具列表的时长。`tool_timeout_sec` 仅作用于注册完成后的单次工具调用，不能延长启动超时。修改此配置后需要重启 Codex session，才能重新建立 MCP 工具目录。
+
+如果你又启动了一个 IDE，或 IDE 重启后端口发生变化，请重新连接 MCP 服务或重启客户端以刷新工具列表。
 
 ## 环境变量
 

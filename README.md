@@ -20,6 +20,16 @@ Most MCP tools exposed by JetBrains IDEs are shared, but individual IDEs may add
 
 ## Solution
 
+```mermaid
+flowchart LR
+    A["Claude Code / Codex"] -->|stdio| R["JetBrains MCP Servers Router"]
+    R -->|/work/api| I["IntelliJ IDEA"]
+    R -->|/work/data| P["PyCharm"]
+    R -->|/work/cli| T["RustRover"]
+```
+
+For example, a call with `projectPath=/work/data` goes only to PyCharm.
+
 The router exposes a **single stdio MCP endpoint**. On every tool call it:
 
 1. Resolves the target project path (`projectPath` argument → `JBMCP_DEFAULT_PROJECT` env var → current working directory)
@@ -77,11 +87,21 @@ Use an absolute checkout path so the client can start the router from any projec
 }
 ```
 
-If you start another JetBrains IDE during development, or an IDE restart changes its MCP port, run `/mcp reload` (or the equivalent operation in your coding agent) to refresh the MCP tool list.
+### Claude Code
+
+Register once at user scope for all projects. Run `/mcp` inside Claude Code to check the connection.
+
+```sh
+claude mcp add --transport stdio --scope user jetbrains-mcp -- uvx jetbrains-mcp-servers-router
+```
 
 ### Codex
 
-Add the router to `~/.codex/config.toml` as a stdio MCP server:
+```sh
+codex mcp add jetbrains-mcp -- uvx jetbrains-mcp-servers-router
+```
+
+Alternatively, edit `~/.codex/config.toml` to customize the startup and tool timeouts:
 
 ```toml
 [mcp_servers.jetbrains-mcp]
@@ -92,6 +112,8 @@ tool_timeout_sec = 600
 ```
 
 `startup_timeout_sec` controls how long Codex waits for the router to start, initialize, and return its tool list. `tool_timeout_sec` applies only after registration, to individual tool calls; it does not extend the startup timeout. Restart the Codex session after changing this configuration so its MCP tool catalog is rebuilt.
+
+If you start another IDE or an IDE restarts on a different port, reconnect the MCP server or restart your client to refresh the tool list.
 
 ## Environment Variables
 
