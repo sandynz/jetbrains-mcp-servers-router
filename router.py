@@ -12,7 +12,7 @@ JetBrains MCP Router — routes MCP tool calls to the correct JetBrains IDE.
 Exposes a single MCP server over stdio. On each tool call it:
   1. Resolves the project path (from ``projectPath`` arg → env var → CWD)
   2. Looks up a file-based cache for the IDE URL that owns that project
-  3. On cache miss, concurrently probes candidate ports and calls
+  3. On cache miss, checks known IDEs before remaining ports and calls
      ``get_repositories`` on each responding IDE to find the right one
   4. Forwards the call to the correct IDE's ``/stream`` endpoint (MCP
      Streamable HTTP), injecting the resolved ``projectPath`` into the args
@@ -42,11 +42,13 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from collections.abc import Iterator
+from enum import Enum, auto
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from time import perf_counter
 from typing import Any
-from weakref import WeakValueDictionary
 
 import httpx
 from mcp import types
@@ -173,14 +175,24 @@ def _load_cache() -> None:
 
 
 def _save_cache() -> None:
+    temp = None
     try:
         _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CACHE_PATH.write_text(
-            json.dumps(_route_cache, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=_CACHE_PATH.parent, delete=False
+        ) as stream:
+            temp = Path(stream.name)
+            json.dump(_route_cache, stream, indent=2, ensure_ascii=False)
+        os.replace(temp, _CACHE_PATH)
+        temp = None
     except Exception as exc:
         log.error("Cache save failed: %s", exc)
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Cache cleanup failed: %s", exc)
 
 
 # ── HTTP client + MCP Streamable HTTP helpers ─────────────────────────────────
@@ -495,8 +507,14 @@ async def _project_paths_at(url: str) -> list[str]:
         return []
 
 
-async def _project_matches_at(url: str, project_path: str) -> bool:
-    """Return whether the IDE at ``url`` accepts ``projectPath`` as an open project."""
+class _Match(Enum):
+    MATCH = auto()
+    MISMATCH = auto()
+    UNAVAILABLE = auto()
+
+
+async def _project_matches_at(url: str, project_path: str) -> _Match:
+    """Only explicit evidence that a project is absent can invalidate its route."""
     try:
         result = await _post(
             url,
@@ -504,75 +522,98 @@ async def _project_matches_at(url: str, project_path: str) -> bool:
             {"name": "get_repositories", "arguments": {"projectPath": project_path}},
         )
         if result.get("isError") is True:
-            open_projects = _project_paths_from_result(result)
-            if open_projects:
-                log.debug(
-                    "IDE at %s rejected project %s; open projects: %s",
-                    url,
-                    project_path,
-                    open_projects,
-                )
-            return False
-        return True
+            if any(
+                "doesn't correspond to any open project" in item.get("text", "")
+                for item in result.get("content", [])
+            ):
+                return _Match.MISMATCH
+            paths = _project_paths_from_result(result)
+            projects = (result.get("structuredContent") or {}).get("projects")
+            if projects == [] or (paths and _norm(project_path) not in paths):
+                return _Match.MISMATCH
+            return _Match.UNAVAILABLE
+        if result.get("isError", False) is False:
+            types.CallToolResult.model_validate({"content": [], **result})
+            if "content" in result or "structuredContent" in result:
+                return _Match.MATCH
     except (ConnectionError, TimeoutError) as exc:
         log.debug("get_repositories at %s unreachable: %s", url, exc)
-        return False
     except Exception as exc:
         log.warning("get_repositories at %s failed unexpectedly: %s", url, exc)
-        return False
+    return _Match.UNAVAILABLE
 
 
-async def _discover_ide(project_path: str) -> str | None:
-    """Concurrently probe all candidate ports; return the URL that owns the project."""
-    normalized = _norm(project_path)
+def _candidate_batches(cached: str | None) -> Iterator[tuple[str, list[str]]]:
+    # Snapshot once so concurrent handshakes cannot move a port between passes.
+    known = set(_session_ids)
+    if cached:
+        yield "cache", [cached]
+    for source in ("known", "discovery"):
+        if source == "known" and not known:
+            continue
+        for batch in _port_batches():
+            urls = [_stream_url(port) for port in batch]
+            candidates = [u for u in urls if u != cached and (u in known) == (source == "known")]
+            if candidates:
+                yield source, candidates
 
-    async def probe(port: int) -> tuple[str, bool]:
-        url = _stream_url(port)
-        return url, await _project_matches_at(url, normalized)
 
-    for batch in _port_batches():
-        for url, matched in await asyncio.gather(*(probe(p) for p in batch)):
-            if matched:
-                log.info("Discovered %s → %s", normalized, url)
-                return url
-    return None
+_inflight_routes: dict[str, asyncio.Task[str]] = {}
 
 
-# Keep a lock only while callers are resolving the same project.
-_route_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+def _route_done(path: str, task: asyncio.Task[str]) -> None:
+    if _inflight_routes.get(path) is task:
+        del _inflight_routes[path]
+    if not task.cancelled():
+        task.exception()  # Observe failures even if all waiters cancelled.
 
 
 async def _route(project_path: str) -> str:
-    """Return the IDE URL for ``project_path``, using the cache when valid."""
-    normalized = _norm(project_path)
+    """Share only overlapping lookups. Each caller executes its own tool."""
+    path = _norm(project_path)
+    task = _inflight_routes.get(path)
+    if task is None or task.done():
+        task = asyncio.create_task(_resolve_route(path))
+        _inflight_routes[path] = task
+        task.add_done_callback(lambda done: _route_done(path, done))
+    else:
+        log.debug("route shared=true")
+    return await asyncio.shield(task)
 
-    async with _route_locks.setdefault(normalized, asyncio.Lock()):
-        return await _resolve_route(normalized)
 
+async def _resolve_route(path: str) -> str:
+    started = perf_counter()
+    cached = _route_cache.get(path)
+    checked = 0
+    rejected = False
+    for source, urls in _candidate_batches(cached):
+        checked += len(urls)
+        if len(urls) == 1:
+            results = [await _project_matches_at(urls[0], path)]
+        else:
+            results = await asyncio.gather(*(_project_matches_at(url, path) for url in urls))
+        if source == "cache":
+            rejected = results[0] is _Match.MISMATCH
+        for url, status in zip(urls, results):
+            if status is _Match.MATCH:
+                if cached != url:
+                    _route_cache[path] = url
+                    _save_cache()
+                log.debug("route source=%s url=%s checked=%d elapsed_ms=%.2f",
+                          source, url, checked, (perf_counter() - started) * 1000)
+                return url
 
-async def _resolve_route(normalized: str) -> str:
-    if normalized in _route_cache:
-        url = _route_cache[normalized]
-        if await _project_matches_at(url, normalized):
-            return url
-        log.warning(
-            "IDE at %s no longer has project %s (port reassigned?); re-discovering",
-            url, normalized,
-        )
-        del _route_cache[normalized]
-        _session_ids.pop(url, None)
+    if rejected:
+        del _route_cache[path]
         _save_cache()
-
-    url = await _discover_ide(normalized)
-    if url is None:
-        raise RuntimeError(
-            f"No JetBrains IDE found for project: {normalized}\n"
-            f"Checked ports {_port_description()}. "
-            "Is the IDE running with its built-in MCP server enabled?"
-        )
-    _route_cache[normalized] = url
-    _save_cache()
-    return url
+    log.debug("route source=none checked=%d elapsed_ms=%.2f", checked, (perf_counter() - started) * 1000)
+    if cached and not rejected:
+        raise RuntimeError(f"Cannot verify cached IDE at {cached} for {path}. It may be busy or offline.")
+    raise RuntimeError(
+        f"No JetBrains IDE found for project: {path}\n"
+        f"Checked ports {_port_description()}. "
+        "Is the IDE running with its built-in MCP server enabled?"
+    )
 
 
 # ── MCP server ────────────────────────────────────────────────────────────────
@@ -651,9 +692,13 @@ async def handle_call_tool(
 
     url = await _route(resolved)
     log.info("tool=%s → %s (project: %s)", name, url, resolved)
-    result = await _post(
-        url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
-    )
+    started = perf_counter()
+    try:
+        result = await _post(
+            url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
+        )
+    finally:
+        log.debug("tool=%s url=%s elapsed_ms=%.2f", name, url, (perf_counter() - started) * 1000)
 
     # Some IDE responses omit content when only structured data is available.
     if "content" not in result:

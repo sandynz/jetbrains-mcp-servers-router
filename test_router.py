@@ -633,7 +633,7 @@ async def t21_failed_handshake():
     for response in (make_404(), make_json_resp({}), make_json_resp({"serverInfo": {"name": "other"}})):
         reset()
         router._http, _ = make_mock([response])
-        assert not await router._project_matches_at(url, _fake_path("private"))
+        assert await router._project_matches_at(url, _fake_path("private")) is router._Match.UNAVAILABLE
         router._http.post.assert_awaited_once()
         assert router._http.post.call_args.kwargs["json"]["method"] == "initialize"
         assert url not in router._session_ids
@@ -658,14 +658,14 @@ async def t22_multi_ide():
             return httpx.Response(202)
         if method == "tools/list":
             return make_json_resp({"tools": [{"name": "shared"}, {"name": f"ide_{port}"}]})
-        return make_json_resp({"isError": port != 64561})
+        return make_json_resp({"isError": port != 64561, "content": []})
 
     with patch.object(router, "_PORTS", range(64342, 64562)):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as router._http:
             tools = await router.handle_list_tools()
             assert sorted(seen) == list(router._PORTS)
             assert [t.name for t in tools] == ["shared", "ide_64342", "ide_64479", "ide_64480", "ide_64561"]
-            assert await router._discover_ide(".") == router._stream_url(64561)
+            assert await router._route(".") == router._stream_url(64561)
     reset()
 
 
@@ -745,25 +745,25 @@ async def t26_concurrent_stale_route():
     print("T26: concurrent calls replace a stale route only once")
     reset()
     project = router._norm(_fake_path("stale"))
-    router._route_cache[project] = "old"
+    old, new = map(router._stream_url, (9981, 9982))
+    router._route_cache[project] = old
+    probes = []
 
     async def matches(url, path):
+        probes.append(url)
         await asyncio.sleep(0)
-        return url == "new"
-
-    async def discover(path):
-        await asyncio.sleep(0)
-        return "new"
+        return router._Match.MATCH if url == new else router._Match.MISMATCH
 
     with (
+        patch.object(router, "_PORTS", (9981, 9982)),
         patch.object(router, "_project_matches_at", matches),
-        patch.object(router, "_discover_ide", side_effect=discover) as discovery,
-        patch.object(router, "_save_cache"),
+        patch.object(router, "_save_cache") as save,
     ):
         results = await asyncio.gather(router._route(project), router._route(project))
-        assert results == ["new", "new"]
-        assert router._route_cache[project] == "new"
-        discovery.assert_awaited_once_with(project)
+        assert results == [new, new]
+        assert router._route_cache[project] == new
+        assert probes == [old, new]
+        save.assert_called_once_with()
     reset()
 
 
@@ -790,7 +790,7 @@ async def t28_discovery_retry():
         reset()
         router._session_ids[url] = "old"
         router._http, calls = make_mock([failure, *init_seq("new"), make_tool_resp()])
-        assert await router._project_matches_at(url, _fake_path("project"))
+        assert await router._project_matches_at(url, _fake_path("project")) is router._Match.MATCH
         assert calls[0] == 4 and router._session_ids[url] == "new"
     reset()
 
@@ -803,6 +803,223 @@ async def t29_identity():
         await router._initialize(router._stream_url(9994))
     info = router._http.post.await_args_list[0].kwargs["json"]["params"]["clientInfo"]
     assert info == {"name": router.server.name, "version": "9.8.7"}
+    reset()
+
+
+async def t30_match_states():
+    print("T30: distinguish rejection from temporary or malformed responses")
+    project = router._norm(_fake_path("target"))
+    other = _fake_path("other")
+    for result, expected in [
+        ({"content": []}, router._Match.MATCH),
+        ({"isError": True, "content": [{"text": "IDE busy"}]}, router._Match.UNAVAILABLE),
+        ({"isError": True, "structuredContent": {"projects": [{"path": other}]}}, router._Match.MISMATCH),
+        ({"isError": True, "structuredContent": {"projects": [{"path": project}]}}, router._Match.UNAVAILABLE),
+        ({"isError": True, "structuredContent": {"projects": []}}, router._Match.MISMATCH),
+        ({"isError": True, "content": [{"text": "doesn't correspond to any open project"}]},
+         router._Match.MISMATCH),
+        ({}, router._Match.UNAVAILABLE),
+        ({"content": "malformed"}, router._Match.UNAVAILABLE),
+    ]:
+        with patch.object(router, "_post", AsyncMock(return_value=result)):
+            assert await router._project_matches_at("mock", project) is expected
+
+
+async def t31_busy_cache():
+    print("T31: timeouts preserve cache and session without forwarding")
+    reset()
+    path = router._norm(".")
+    url = router._stream_url(9981)
+    router._route_cache[path] = url
+    router._session_ids[url] = "session"
+    with (
+        patch.object(router, "_PORTS", (9981,)),
+        patch.object(router, "_post", side_effect=TimeoutError) as post,
+        patch.object(router, "_save_cache") as save,
+    ):
+        try:
+            await router.handle_call_tool("example", {"projectPath": path})
+        except RuntimeError as exc:
+            assert "busy or offline" in str(exc)
+        else:
+            raise AssertionError("Unverified route was used")
+        assert router._route_cache[path] == url and router._session_ids[url] == "session"
+        assert post.await_count == 1 and post.await_args.args[2]["name"] == "get_repositories"
+        save.assert_not_called()
+
+
+async def t32_rejection():
+    print("T32: an explicit mismatch evicts only the project mapping")
+    reset()
+    url = router._stream_url(9981)
+    path = router._norm(".")
+    router._route_cache[path] = url
+    router._session_ids[url] = "session"
+    with (
+        patch.object(router, "_PORTS", (9981,)),
+        patch.object(router, "_project_matches_at", return_value=router._Match.MISMATCH) as probe,
+        patch.object(router, "_save_cache") as save,
+    ):
+        result, = await asyncio.gather(router._route(path), return_exceptions=True)
+        assert isinstance(result, RuntimeError)
+        assert path not in router._route_cache and router._session_ids[url] == "session"
+        probe.assert_awaited_once_with(url, path)
+        save.assert_called_once_with()
+
+
+async def t33_busy_takeover():
+    print("T33: an available IDE replaces an unavailable route in one write")
+    reset()
+    old, new = map(router._stream_url, (9981, 9982))
+    path = router._norm(".")
+    router._route_cache[path] = old
+    with (
+        patch.object(router, "_PORTS", (9981, 9982)),
+        patch.object(router, "_project_matches_at",
+                     side_effect=[router._Match.UNAVAILABLE, router._Match.MATCH]) as probe,
+        patch.object(router, "_save_cache") as save,
+    ):
+        assert await router._route(path) == new == router._route_cache[path]
+        assert [c.args[0] for c in probe.await_args_list] == [old, new]
+        save.assert_called_once_with()
+
+
+async def t34_known_first():
+    print("T34: known IDEs win in configured order, including sessionless IDEs")
+    reset()
+    a, b = map(router._stream_url, (9981, 9982))
+    router._session_ids.update({b: "session", a: ""})
+    with (
+        patch.object(router, "_PORTS", (9980, 9981, 9982)),
+        patch.object(router, "_project_matches_at", return_value=router._Match.MATCH) as probe,
+        patch.object(router, "_save_cache") as save,
+    ):
+        assert await router._route(".") == a
+        assert [c.args[0] for c in probe.await_args_list] == [a, b]
+        save.assert_called_once_with()
+
+
+async def t35_fallback():
+    print("T35: fall back to remaining ports without repeated probes")
+    reset()
+    a, b, c = map(router._stream_url, (9981, 9982, 9983))
+    router._session_ids[b] = "session"
+    async def probe(url, path):
+        router._session_ids[c] = "concurrent handshake"
+        return router._Match.MATCH if url == c else router._Match.MISMATCH
+
+    with (
+        patch.object(router, "_PORTS", (9981, 9982, 9983)),
+        patch.object(router, "_PROBE_BATCH_SIZE", 1),
+        patch.object(router, "_project_matches_at", side_effect=probe) as calls,
+        patch.object(router, "_save_cache"),
+    ):
+        assert await router._route(".") == c
+        assert [call.args[0] for call in calls.await_args_list] == [b, a, c]
+
+
+async def t36_shared_success():
+    print("T36: overlapping calls share validation but execute independently")
+    reset()
+    path = router._norm(".")
+    router._route_cache[path] = router._stream_url(9981)
+    with (
+        patch.object(router, "_project_matches_at", return_value=router._Match.MATCH) as probe,
+        patch.object(router, "_post", return_value={"content": []}) as post,
+        patch.object(router, "_save_cache") as save,
+    ):
+        await asyncio.gather(*(router.handle_call_tool("example", {"projectPath": path, "i": i})
+                               for i in range(6)))
+        assert probe.await_count == 1
+        assert sorted(c.args[2]["arguments"]["i"] for c in post.await_args_list) == list(range(6))
+        await router._route(path)
+        assert probe.await_count == 2
+        save.assert_not_called()
+
+
+async def t37_shared_failure():
+    print("T37: shared failures clear immediately and allow the next attempt")
+    reset()
+    with (
+        patch.object(router, "_PORTS", (9981, 9982)),
+        patch.object(router, "_project_matches_at", return_value=router._Match.MISMATCH) as probe,
+        patch.object(router, "_save_cache"),
+    ):
+        results = await asyncio.gather(*(router._route(".") for _ in range(6)), return_exceptions=True)
+        assert all(isinstance(r, RuntimeError) for r in results)
+        assert probe.await_count == 2 and not router._inflight_routes
+        probe.return_value = router._Match.MATCH
+        assert await router._route(".") == router._stream_url(9981)
+
+
+async def t38_cancellation():
+    print("T38: cancelling one waiter leaves the shared query running")
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def resolve(path):
+        entered.set()
+        await release.wait()
+        return "ok"
+
+    with patch.object(router, "_resolve_route", side_effect=resolve) as lookup:
+        first = asyncio.create_task(router._route("."))
+        await entered.wait()
+        second = asyncio.create_task(router._route("."))
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        release.set()
+        assert first.cancelled() and await second == "ok"
+        assert lookup.await_count == 1 and not router._inflight_routes
+
+
+async def t39_parallel_projects():
+    print("T39: different paths resolve concurrently")
+    both = asyncio.Event()
+    seen = set()
+    async def resolve(path):
+        seen.add(path)
+        if len(seen) == 2:
+            both.set()
+        await both.wait()
+        return path
+
+    with patch.object(router, "_resolve_route", resolve):
+        paths = [_fake_path("one"), _fake_path("two")]
+        results = await asyncio.wait_for(asyncio.gather(*(router._route(p) for p in paths)), 5)
+        assert results == [router._norm(p) for p in paths]
+
+
+def t40_atomic_failure():
+    print("T40: failed replacement preserves the original file and removes the temp file")
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "cache.json"
+        target.write_text("{}", encoding="utf-8")
+        with (
+            patch.object(router, "_CACHE_PATH", target),
+            patch.object(router.os, "replace", side_effect=PermissionError) as replace,
+            patch.object(router.log, "error") as error,
+        ):
+            router._save_cache()
+            error.assert_called_once()
+            assert replace.call_args.args[0].parent == target.parent
+        assert target.read_text() == "{}" and list(target.parent.iterdir()) == [target]
+
+
+async def t41_timings():
+    print("T41: DEBUG timings separate routing and execution without tool data")
+    reset()
+    with (
+        patch.object(router, "_PORTS", (9981,)),
+        patch.object(router, "_project_matches_at", return_value=router._Match.MATCH),
+        patch.object(router, "_post", return_value={"content": []}),
+        patch.object(router, "_save_cache"),
+        patch.object(router.log, "debug") as debug,
+    ):
+        await router.handle_call_tool("example", {"secret": "private-value"})
+        lines = [c.args[0] % c.args[1:] for c in debug.call_args_list]
+        assert any("source=discovery" in line and "checked=1 elapsed_ms=" in line for line in lines)
+        assert any("tool=example" in line and "elapsed_ms=" in line for line in lines)
+        assert "private-value" not in str(lines)
     reset()
 
 
@@ -837,8 +1054,20 @@ async def run():
     await t27_no_tool_replay()
     await t28_discovery_retry()
     await t29_identity()
+    await t30_match_states()
+    await t31_busy_cache()
+    await t32_rejection()
+    await t33_busy_takeover()
+    await t34_known_first()
+    await t35_fallback()
+    await t36_shared_success()
+    await t37_shared_failure()
+    await t38_cancellation()
+    await t39_parallel_projects()
+    t40_atomic_failure()
+    await t41_timings()
     print("=" * 55)
-    print("All 29 tests PASSED \u2705")
+    print("All 41 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

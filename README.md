@@ -35,7 +35,7 @@ The router exposes a **single stdio MCP endpoint**. On every tool call it:
 
 1. Resolves the target project path (`projectPath` argument → `JBMCP_DEFAULT_PROJECT` env var → current working directory)
 2. Looks up a file-based cache (`~/.jetbrains-mcp-servers-router/cache.json`) for the IDE URL that owns that project
-3. On a cache miss, **concurrently probes** candidate ports (default: 64342–64561), calls `get_repositories` on each responding IDE, and matches the project path
+3. On a cache miss, checks connected IDEs with `get_repositories` before probing the remaining candidate ports (default 64342–64561)
 4. Forwards the call to the correct IDE's `/stream` endpoint, injecting the resolved `projectPath`
 
 The **union** of all connected IDEs' tool lists is returned, so IDE-specific tools (e.g. `runNotebookCell` in PyCharm, `run_inspection_kts` in RustRover) are all visible to the coding agent.
@@ -149,15 +149,18 @@ If a future JetBrains tool adds a `timeout` argument with unclear units or seman
 
 ## How Routing Works
 
-1. **First call for a project** — the router probes all candidate ports concurrently, calls `get_repositories` on each responding IDE, and matches the normalized project path. The result is written to the cache.
-2. **Subsequent calls** — the cache is checked first. If the cached IDE no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
-3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project.
+1. **Tool list** — `tools/list` checks all candidate ports and combines the tools from responding IDEs.
+2. **Project routing** — Each lookup validates the cached IDE first, then checks IDEs with established MCP sessions, then the remaining ports. Within each group, the first match in configured port order wins. Each port is checked once per lookup.
+3. **Concurrent calls** — Overlapping requests for the same project share one lookup. Tool calls still run independently. Once the lookup finishes, the next request validates the route again.
+4. **Invalidation** — An explicit project rejection invalidates the mapping. If the IDE is temporarily unavailable and no other IDE confirms ownership, the router keeps the mapping and returns an error without forwarding the call.
 
 ## Cache and logs
 
 The route cache lives at `~/.jetbrains-mcp-servers-router/cache.json` (override with `JBMCP_CACHE`). It maps normalized project paths to IDE URLs. Each cached entry is validated on use — stale entries are replaced automatically.
 
 When you set `JBMCP_CACHE`, `router.log` follows the cache file into its directory unless you set `JBMCP_LOG_FILE` separately. On upgrade, the router rebuilds the cache as needed. It leaves files in the previous default directory (`~/.jetbrains-mcp-router/`) in place.
+
+When a mapping changes, the router writes a temporary file in the same directory and atomically replaces the cache. Concurrent processes use last-writer-wins semantics. Set `JBMCP_DEBUG=1` to see the route source, probe count, shared lookups and separate routing and tool timings on stderr.
 
 ## License
 

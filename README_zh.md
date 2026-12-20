@@ -35,7 +35,7 @@ flowchart LR
 
 1. 解析目标项目路径：`projectPath` 参数 → `JBMCP_DEFAULT_PROJECT` 环境变量 → 当前工作目录（CWD）
 2. 查找文件缓存（`~/.jetbrains-mcp-servers-router/cache.json`），找出该项目对应的 IDE URL
-3. 缓存未命中时，**并发探测**候选端口（默认 64342–64561），对每个响应的 IDE 调用 `get_repositories` 并匹配项目路径
+3. 缓存未命中时，先向已连接的 IDE 调用 `get_repositories` 验证项目归属，若没有匹配再并发检查其余候选端口（默认 64342–64561）
 4. 将工具调用转发到正确 IDE 的 `/stream` 端点，同时注入解析后的 `projectPath`
 
 路由器返回所有已连接 IDE 工具列表的**并集**，因此各 IDE 的专属工具（如 PyCharm 的 `runNotebookCell`、RustRover 的 `run_inspection_kts`）全部对 coding agent 可见。
@@ -149,15 +149,18 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 
 ## 路由机制
 
-1. **首次调用某项目** — 并发探测所有候选端口，对每个响应的 IDE 调用 `get_repositories`，匹配归一化后的项目路径，结果写入缓存。
-2. **后续调用** — 优先查缓存。若缓存中的 IDE 已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
-3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。
+1. **工具列表** — `tools/list` 检查所有候选端口，合并各 IDE 提供的工具。
+2. **项目路由** — 每次先验证缓存中的 IDE，再检查已建立 MCP 会话的 IDE，最后检查剩余端口。同一组内按配置的端口顺序选取匹配项，每轮只检查每个端口一次。
+3. **并发请求** — 同一项目的路由查询在执行期间可以共享。每个工具调用仍独立执行。查询结束后，下次调用会重新验证项目归属。
+4. **缓存失效** — IDE 明确拒绝项目路径时，路由器移除旧映射。如果 IDE 暂时无法响应且没有其他 IDE 确认接管，路由器保留映射并返回错误，不会向未经验证的 IDE 转发工具调用。
 
 ## 缓存与日志
 
 路由缓存默认存储在 `~/.jetbrains-mcp-servers-router/cache.json`（可用 `JBMCP_CACHE` 覆盖）。格式为归一化项目路径 → IDE URL 的映射。每次使用时会校验缓存有效性，过期条目自动替换。
 
 自定义 `JBMCP_CACHE` 后，`router.log` 默认跟随缓存文件所在目录。可通过 `JBMCP_LOG_FILE` 单独指定日志路径。升级后，路由器会按需重建缓存，旧目录 `~/.jetbrains-mcp-router/` 中的文件不会自动迁移或删除。
+
+路由映射变化时，路由器在同一目录写入临时文件，再原子替换缓存文件。多个进程同时更新时，以最后一次成功写入为准。设置 `JBMCP_DEBUG=1` 可在 stderr 查看路由来源、探测数量、共享查询标记及路由和工具调用各自的耗时。
 
 ## 许可证
 
