@@ -1,58 +1,53 @@
 # Publishing a release
 
-Run these commands from the repository root with Python 3.11+ and [uv](https://docs.astral.sh/uv/).
-Install the official [mcp-publisher CLI](https://modelcontextprotocol.io/registry/quickstart) before the registry step.
+The [Release workflow](https://github.com/sandynz/jetbrains-mcp-servers-router/actions/workflows/release.yml)
+publishes stable GitHub Releases. A push, tag alone, draft, pre-release or manual
+run cannot publish packages. The existing 0.1.0 release predates this workflow.
 
-## Prepare and verify
+## One-time setup
 
-1. Set the same release version in `pyproject.toml` and both version fields of `server.json`.
-2. Keep the `mcp-name` comment in `README.md` identical to the registry name.
-   The registry checks the long description of the uploaded PyPI package.
-3. Test and build. Use a clean checkout or ensure `dist/` contains only this release.
+- Create the GitHub environments `pypi` and `mcp-registry`. In each environment,
+  allow only selected deployment tags matching `v*`. Restrict who can create
+  release tags and review workflow changes before tagging.
+- In [PyPI publishing settings](https://pypi.org/manage/project/jetbrains-mcp-servers-router/settings/publishing/),
+  add a GitHub Trusted Publisher with owner `sandynz`, repository
+  `jetbrains-mcp-servers-router`, workflow `release.yml` and environment `pypi`.
+- The [MCP Registry](https://modelcontextprotocol.io/registry/github-actions)
+  accepts GitHub OIDC for the `io.github.sandynz/` namespace. Neither publisher
+  needs a long-lived token. Only the two publishing jobs request OIDC credentials.
+- When updating the pinned MCP publisher, update both its release tag and the
+  Linux AMD64 archive SHA-256. The build also verifies its Sigstore bundle.
 
-```sh
-uv run test_router.py
-uv build
-uvx twine check --strict dist/*
-uv publish --dry-run --trusted-publishing never
-```
+## Prepare and rehearse
 
-To test the exact wheel, use the filename printed by the build. For 0.1.0:
+1. Set the same stable version (for example, `0.1.1`) in `pyproject.toml`
+   and both version fields in `server.json`. Keep the README ownership marker.
+2. Push the changes and wait for CI on that commit.
+3. Select **Actions → Release → Run workflow** on the intended ref, or run
+   `gh workflow run release.yml --ref main`. Check that **build** and
+   **rehearsal** pass. This tests the package, CLI handshake, artifacts,
+   PyPI dry run and Registry validation. It stores a temporary GitHub Actions
+   artifact. It does not authenticate to either registry or test live OIDC grants.
 
-```sh
-uvx --from ./dist/jetbrains_mcp_servers_router-0.1.0-py3-none-any.whl jetbrains-mcp-servers-router
-```
+## Publish
 
-The process waits for an MCP client on stdio. Stop it with Ctrl+C.
-Commit and push the release files before publishing so the repository matches the distribution.
+Create a GitHub Release with a new tag matching the version (for example,
+`v0.1.1`) on the tested commit. Publish it as a stable release. GitHub makes
+the release public immediately, before the package publishing jobs finish.
 
-## Publish to PyPI
+The workflow builds once, verifies the tag and package metadata, and publishes
+the tested distributions to PyPI. It compares the published SHA-256 hashes
+and README marker, then starts the exact version from PyPI via uvx.
+Only after those checks pass does it publish server.json to the MCP Registry
+and verify the active version, package and transport.
 
-Set `UV_PUBLISH_TOKEN` privately in your shell or secret manager with a PyPI token
-authorized to publish this project. Keep credentials out of Git.
+## Recover a failed release
 
-```sh
-uv publish
-```
+Use **Re-run failed jobs** on the original release run within the 14-day
+artifact retention period. This preserves successful steps in earlier jobs
+and reuses the tested files. Manual dispatch always rehearses.
 
-Verify the [PyPI listing](https://pypi.org/project/jetbrains-mcp-servers-router/)
-links to this repository. Test the released version from outside the checkout:
-
-```sh
-uvx jetbrains-mcp-servers-router@0.1.0
-```
-
-## Publish to the Official MCP Registry
-
-Once PyPI serves the new version, authenticate as the GitHub user `sandynz`
-and publish from the directory containing `server.json`.
-
-```sh
-mcp-publisher login github
-mcp-publisher publish
-```
-
-Search the [registry](https://registry.modelcontextprotocol.io/) for
-`io.github.sandynz/jetbrains-mcp-servers-router` and verify the version and PyPI identifier.
-If registry publication fails, correct the registry metadata and retry that step.
-PyPI does not allow replacing an uploaded distribution with the same filename.
+If PyPI is already verified, retry only the failed Registry stage and its
+dependents. Existing PyPI filenames are skipped and checked against the build.
+A hash mismatch stops publication. Investigate before proceeding. If the
+published files need changes, use a new version. Never move the old tag.

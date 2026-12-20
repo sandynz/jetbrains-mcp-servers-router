@@ -1,5 +1,6 @@
-"""Launch the built wheel outside the checkout and initialize MCP over stdio."""
+"""Launch the built wheel or published version outside the checkout and initialize MCP over stdio."""
 
+import argparse
 import asyncio
 import json
 import os
@@ -11,9 +12,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def main():
+async def main(published):
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    wheel, = (ROOT / "dist").glob("*.whl")
+    if published:
+        command = ["--refresh-package", project["name"], "--default-index", "https://pypi.org/simple",
+                   f"{project['name']}@{project['version']}"]
+    else:
+        wheel, = (ROOT / "dist").glob("*.whl")
+        command = ["--from", str(wheel), project["name"]]
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -26,7 +32,7 @@ async def main():
     }
     with tempfile.TemporaryDirectory() as tmp:
         proc = await asyncio.create_subprocess_exec(
-            "uvx", "--python", sys.executable, "--from", str(wheel), project["name"],
+            "uvx", "--python", sys.executable, *command,
             cwd=tmp,
             env=dict(os.environ, JBMCP_CACHE=str(Path(tmp) / "cache.json"), JBMCP_LOG_FILE=""),
             stdin=asyncio.subprocess.PIPE,
@@ -55,4 +61,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--published", action="store_true", help="Install this version from PyPI")
+    asyncio.run(main(parser.parse_args().published))
