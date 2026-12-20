@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -83,8 +83,11 @@ def assert_read_timeout(timeout, expected):
     assert actual == expected, f"expected read timeout {expected}, got {actual}"
 
 # Init sequence helper: [initialize-resp, notif-resp]
+INIT_RESULT = {"serverInfo": {"name": "PyCharm MCP Server"}, "capabilities": {"tools": {}}}
+
+
 def init_seq(session_id="s1"):
-    return [make_json_resp({}, session_id=session_id), make_notif_resp()]
+    return [make_json_resp(INIT_RESULT, session_id=session_id), make_notif_resp()]
 
 
 # ── T1: _extract_sse ─────────────────────────────────────────────────────────
@@ -126,11 +129,13 @@ def t3_cache():
         try:
             reset()
             key = router._norm(_fake_path("test_proj"))
-            router._route_cache[key] = "http://127.0.0.1:64342/stream"
+            url = router._stream_url(router._PORTS[0])
+            router._route_cache[key] = url
+            router._route_cache["old"] = "http://obsolete.invalid:64342/stream"
             router._save_cache()
             router._route_cache.clear()
             router._load_cache()
-            assert router._route_cache.get(key) == "http://127.0.0.1:64342/stream"
+            assert router._route_cache == {key: url}
             print(f"  {P} saved and reloaded correctly\n")
         finally:
             router._CACHE_PATH = old
@@ -229,15 +234,11 @@ async def t7_dead_port():
     print("T7: dead port -> _project_paths_at returns []")
     reset()
     url = "http://127.0.0.1:9991/stream"
-    # _initialize ConnectError -> NOT added to _session_ids; actual call also ConnectError -> ConnectionError
-    seq = [
-        httpx.ConnectError("refused", request=req(9991)),   # _initialize fails
-        httpx.ConnectError("refused", request=req(9991)),   # actual call -> ConnectionError
-    ]
-    mock, _ = make_mock(seq)
+    mock, _ = make_mock([httpx.ConnectError("refused", request=req(9991))])
     router._http = mock
 
     paths = await router._project_paths_at(url)
+    mock.post.assert_awaited_once()
     assert paths == [], f"expected [], got {paths}"
     assert url not in router._session_ids, "dead port should NOT be in _session_ids (allows re-init later)"
     print(f"  {P} ConnectError -> empty list, no exception raised")
@@ -251,29 +252,12 @@ async def t11_late_start_ide():
     url = "http://127.0.0.1:9980/stream"
     project = _fake_path("project_a")
 
-    # First call: _initialize fails (IDE not yet running), actual request also fails
-    call_count = [0]
     ide_result = {"structuredContent": {"projects": [{"path": project}]}}
-
-    async def smart_post(target_url, **kw):
-        call_count[0] += 1
-        n = call_count[0]
-        r = httpx.Request("POST", target_url)
-        if n <= 2:
-            # Calls 1-2: both fail (IDE dead at startup)
-            raise httpx.ConnectError("not yet", request=r)
-        elif n == 3:
-            # Call 3: _initialize (IDE now alive)
-            return make_json_resp({}, session_id="late-s", url=target_url)
-        elif n == 4:
-            # Call 4: notifications/initialized
-            return make_notif_resp(url=target_url)
-        else:
-            # Call 5: get_repositories
-            return make_json_resp(ide_result, url=target_url)
-
-    mock = AsyncMock()
-    mock.post.side_effect = smart_post
+    mock, _ = make_mock([
+        httpx.ConnectTimeout("not yet", request=req(9980)),
+        *init_seq("late-s"),
+        make_json_resp(ide_result),
+    ])
     router._http = mock
 
     # First call: IDE dead -> returns []
@@ -400,11 +384,8 @@ async def t10_cache_stale():
         ],
     }
 
-    # _discover_ide probes _PORT_COUNT ports; we override them to use only 2 ports for speed
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9987
-    router._PORT_COUNT = 2
+    old_ports = router._PORTS
+    router._PORTS = range(9987, 9989)
 
     # Port 9987: correct IDE accepts the projectPath; port 9988 rejects it.
     call_counts = {"9987": 0, "9988": 0}
@@ -414,7 +395,7 @@ async def t10_cache_stale():
         if port == "9987":
             # _initialize + notif + get_repositories
             if call_counts["9987"] == 1:
-                return make_json_resp({}, session_id="new-s")
+                return make_json_resp(INIT_RESULT, session_id="new-s")
             elif call_counts["9987"] == 2:
                 return make_notif_resp()
             else:
@@ -425,7 +406,10 @@ async def t10_cache_stale():
                     }
                 )
         elif port == "9988":
-            # Validation and discovery calls both reject the target projectPath.
+            if kw["json"]["method"] == "initialize":
+                return make_json_resp(INIT_RESULT)
+            if kw["json"]["method"] == "notifications/initialized":
+                return make_notif_resp()
             return make_json_resp(stale_result)
 
     mock_client = AsyncMock()
@@ -438,8 +422,7 @@ async def t10_cache_stale():
         assert norm not in router._route_cache or router._route_cache[norm] == correct_url
         print(f"  {P} stale cache detected, re-discovered correct IDE at {correct_url}\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router._PORTS = old_ports
         reset()
 
 
@@ -449,10 +432,8 @@ async def t12_route_no_ide_found():
     reset()
     project = _fake_path("orphan_project")
 
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9970
-    router._PORT_COUNT = 2
+    old_ports = router._PORTS
+    router._PORTS = range(9970, 9972)
 
     async def all_dead(target_url, **kw):
         raise httpx.ConnectError("refused", request=httpx.Request("POST", target_url))
@@ -469,8 +450,7 @@ async def t12_route_no_ide_found():
             assert "No JetBrains IDE found" in str(e), str(e)
             print(f"  {P} RuntimeError raised: 'No JetBrains IDE found'\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router._PORTS = old_ports
         reset()
 
 
@@ -497,10 +477,8 @@ def t14_timeout_schema_classification():
 async def t15_tool_list_records_timeout_semantics():
     print("T15: tool list records timeout semantics without schema pollution")
     reset()
-    old_start = router._PORT_START
-    old_count = router._PORT_COUNT
-    router._PORT_START = 9969
-    router._PORT_COUNT = 1
+    old_ports = router._PORTS
+    router._PORTS = range(9969, 9970)
     tool_schema = {
         "type": "object",
         "properties": {"timeout": {"type": "integer", "description": "Timeout in milliseconds"}},
@@ -518,8 +496,7 @@ async def t15_tool_list_records_timeout_semantics():
         assert list(tools[0].inputSchema["properties"]) == ["timeout"]
         print(f"  {P} records millisecond timeout and leaves IDE schema unchanged\n")
     finally:
-        router._PORT_START = old_start
-        router._PORT_COUNT = old_count
+        router._PORTS = old_ports
         reset()
 
 
@@ -629,6 +606,69 @@ async def t18_zero_tool_timeout():
         reset()
 
 
+def t20_ports():
+    print("T20: default range, overrides, validation and batching")
+    with patch.dict(os.environ, {}, clear=True):
+        assert router._configured_ports() == range(64342, 64562)
+        os.environ.update(JBMCP_PORT_START="64479", JBMCP_PORT_COUNT="2")
+        assert list(router._configured_ports()) == [64479, 64480]
+        os.environ["JBMCP_PORT_START"] = "65535"
+        assert list(router._configured_ports()) == [65535]
+        os.environ["JBMCP_PORTS"] = "64480, 64479,64480"
+        assert router._configured_ports() == (64480, 64479)
+        for invalid in ("0", "65536", "abc", "64479,"):
+            os.environ["JBMCP_PORTS"] = invalid
+            try:
+                router._configured_ports()
+                assert False, f"accepted {invalid}"
+            except ValueError as exc:
+                assert "JBMCP_PORTS" in str(exc)
+    with patch.object(router, "_PORTS", range(1000, 1441)):
+        assert [len(batch) for batch in router._port_batches()] == [220, 220, 1]
+
+
+async def t21_failed_handshake():
+    print("T21: failed initialization never receives a project path")
+    url = router._stream_url(64480)
+    for response in (make_404(), make_json_resp({}), make_json_resp({"serverInfo": {"name": "other"}})):
+        reset()
+        router._http, _ = make_mock([response])
+        assert not await router._project_matches_at(url, _fake_path("private"))
+        router._http.post.assert_awaited_once()
+        assert router._http.post.call_args.kwargs["json"]["method"] == "initialize"
+        assert url not in router._session_ids
+
+
+async def t22_multi_ide():
+    print("T22: multiple IDEs, tool union and routing at the last default port")
+    reset()
+    seen = []
+
+    async def respond(request):
+        port = request.url.port
+        method = json.loads(request.content)["method"]
+        if method == "initialize":
+            seen.append(port)
+        if port not in (64342, 64479, 64480, 64561):
+            raise httpx.ConnectError("refused", request=request)
+        if method == "initialize":
+            data = json.dumps({"jsonrpc": "2.0", "id": 1, "result": INIT_RESULT})
+            return httpx.Response(200, text=f"data: {data}\n\n", headers={"content-type": "text/event-stream"})
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            return make_json_resp({"tools": [{"name": "shared"}, {"name": f"ide_{port}"}]})
+        return make_json_resp({"isError": port != 64561})
+
+    with patch.object(router, "_PORTS", range(64342, 64562)):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as router._http:
+            tools = await router.handle_list_tools()
+            assert sorted(seen) == list(router._PORTS)
+            assert [t.name for t in tools] == ["shared", "ide_64342", "ide_64479", "ide_64480", "ide_64561"]
+            assert await router._discover_ide(".") == router._stream_url(64561)
+    reset()
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
@@ -650,8 +690,13 @@ async def run():
     await t16_tool_timeout_drives_router_timeout()
     await t17_ambiguous_timeout_uses_default()
     await t18_zero_tool_timeout()
+    t20_ports()
+    await t21_failed_handshake()
+    await t22_multi_ide()
     print("=" * 55)
-    print("All 19 tests PASSED \u2705")
+    print("All 22 tests PASSED \u2705")
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    with tempfile.TemporaryDirectory() as tmp:
+        router._CACHE_PATH = Path(tmp) / "cache.json"
+        asyncio.run(run())

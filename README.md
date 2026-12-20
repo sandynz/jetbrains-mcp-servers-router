@@ -8,7 +8,7 @@ A single-file Python MCP server that routes tool calls to the correct JetBrains 
 
 ## Problem
 
-JetBrains IDEs (IntelliJ IDEA, PyCharm, RustRover, …) each expose a built-in MCP server, but the port is not fixed by IDE type. Each IDE instance automatically chooses from the candidate port range. When you work on multiple projects simultaneously, each project may be open in a different IDE, and your coding agent needs a way to know which MCP server owns the current project.
+JetBrains IDEs (IntelliJ IDEA, PyCharm, RustRover, …) each expose a built-in MCP server. The actual port can vary by IDE, version, and previous launches. When you work on multiple projects simultaneously, each project may be open in a different IDE, and your coding agent needs a way to know which MCP server owns the current project.
 
 Most MCP tools exposed by JetBrains IDEs are shared, but individual IDEs may add a small number of IDE-specific tools (for example notebook tools in PyCharm or inspection tools in RustRover). Without this router you need one MCP entry per IDE in every coding agent configuration file, and you need to manage port and tool-list changes manually.
 
@@ -18,7 +18,7 @@ The router exposes a **single stdio MCP endpoint**. On every tool call it:
 
 1. Resolves the target project path (`projectPath` argument → `JBMCP_DEFAULT_PROJECT` env var → current working directory)
 2. Looks up a file-based cache (`~/.jetbrains-mcp-router/cache.json`) for the IDE URL that owns that project
-3. On a cache miss, **concurrently probes** candidate ports (default: 64342–64351), calls `get_repositories` on each responding IDE, and matches the project path
+3. On a cache miss, **concurrently probes** candidate ports (default: 64342–64561), calls `get_repositories` on each responding IDE, and matches the project path
 4. Forwards the call to the correct IDE's `/stream` endpoint, injecting the resolved `projectPath`
 
 The **union** of all connected IDEs' tool lists is returned, so IDE-specific tools (e.g. `runNotebookCell` in PyCharm, `run_inspection_kts` in RustRover) are all visible to the coding agent.
@@ -35,7 +35,7 @@ The router uses its own HTTP client between the coding agent and the JetBrains I
 
 In your IDE: **Settings → Tools → MCP Server → Enable MCP Server**
 
-The server starts on an automatically chosen port beginning at 64342.
+The router covers both the original starting port and the newer product-specific starting ports by default.
 
 ## Quick Start
 
@@ -78,7 +78,7 @@ tool_timeout_sec = 600
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `JBMCP_PORT_START` | `64342` | First port to probe |
-| `JBMCP_PORT_COUNT` | `10` | Number of consecutive ports to scan |
+| `JBMCP_PORT_COUNT` | `220` | Number of consecutive ports to scan |
 | `JBMCP_HOST` | `127.0.0.1` | IDE host |
 | `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | Route cache file path |
 | `JBMCP_DEFAULT_PROJECT` | — | Fallback project path when CWD is unknown |

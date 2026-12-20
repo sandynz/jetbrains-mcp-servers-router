@@ -8,7 +8,7 @@
 
 ## 背景
 
-JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP Server，但端口号并不是按 IDE 类型固定分配的，而是从候选端口中自动选择。同时开发多个项目时，每个项目可能在不同的 IDE 中打开，coding agent 需要知道应该使用哪个 MCP Server。
+JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP Server，实际端口可能因 IDE 类型、版本和上次启动时的选择而异。同时开发多个项目时，每个项目可能在不同的 IDE 中打开，coding agent 需要知道应该使用哪个 MCP Server。
 
 各 JetBrains IDE 暴露的 MCP tool 大部分相同，但不同 IDE 仍可能提供少量专属工具（例如 PyCharm 的 notebook 相关工具、RustRover 的检查工具）。没有路由器时，需要在每个 coding agent 的配置里为每个 IDE 单独配置一条 MCP 条目，并手动处理端口和工具列表变化。
 
@@ -18,7 +18,7 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 1. 解析目标项目路径：`projectPath` 参数 → `JBMCP_DEFAULT_PROJECT` 环境变量 → 当前工作目录（CWD）
 2. 查找文件缓存（`~/.jetbrains-mcp-router/cache.json`），找出该项目对应的 IDE URL
-3. 缓存未命中时，**并发探测**候选端口（默认 64342–64351），对每个响应的 IDE 调用 `get_repositories` 并匹配项目路径
+3. 缓存未命中时，**并发探测**候选端口（默认 64342–64561），对每个响应的 IDE 调用 `get_repositories` 并匹配项目路径
 4. 将工具调用转发到正确 IDE 的 `/stream` 端点，同时注入解析后的 `projectPath`
 
 路由器返回所有已连接 IDE 工具列表的**并集**，因此各 IDE 的专属工具（如 PyCharm 的 `runNotebookCell`、RustRover 的 `run_inspection_kts`）全部对 coding agent 可见。
@@ -35,7 +35,7 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 在 IDE 中：**Settings → Tools → MCP Server → Enable MCP Server**
 
-Server 启动后自动占用从 64342 开始的端口。
+路由器的默认范围覆盖旧版的起始端口和新版按 IDE 类型分配的起始端口。
 
 ## 快速开始
 
@@ -78,7 +78,7 @@ tool_timeout_sec = 600
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `JBMCP_PORT_START` | `64342` | 探测起始端口 |
-| `JBMCP_PORT_COUNT` | `10` | 连续探测的端口数量 |
+| `JBMCP_PORT_COUNT` | `220` | 连续探测的端口数量 |
 | `JBMCP_HOST` | `127.0.0.1` | IDE 主机地址 |
 | `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
 | `JBMCP_DEFAULT_PROJECT` | — | CWD 未知时的兜底项目路径 |

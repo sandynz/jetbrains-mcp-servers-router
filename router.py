@@ -20,7 +20,7 @@ Exposes a single MCP server over stdio. On each tool call it:
 Environment variables
 ---------------------
 JBMCP_PORT_START       First port to probe  (default: 64342)
-JBMCP_PORT_COUNT       Number of ports      (default: 10)
+JBMCP_PORT_COUNT       Number of ports      (default: 220)
 JBMCP_HOST             IDE host             (default: 127.0.0.1)
 JBMCP_CACHE            Cache file path      (default: ~/.jetbrains-mcp-router/cache.json)
 JBMCP_DEFAULT_PROJECT  Fallback project when no projectPath in args and CWD unknown
@@ -42,6 +42,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +55,27 @@ log = logging.getLogger(__name__)
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-_PORT_START = int(os.environ.get("JBMCP_PORT_START", "64342"))
-_PORT_COUNT = int(os.environ.get("JBMCP_PORT_COUNT", "10"))
+def _configured_ports() -> range | tuple[int, ...]:
+    explicit = os.environ.get("JBMCP_PORTS", "").strip()
+    if explicit:
+        try:
+            ports = tuple(dict.fromkeys(int(p) for p in explicit.split(",")))
+        except ValueError as exc:
+            raise ValueError("JBMCP_PORTS must be a comma-separated list of integers") from exc
+        if not all(1 <= p <= 65535 for p in ports):
+            raise ValueError("JBMCP_PORTS must contain ports between 1 and 65535")
+        return ports
+
+    start = int(os.environ.get("JBMCP_PORT_START", "64342"))
+    count = int(os.environ.get("JBMCP_PORT_COUNT", "220"))
+    if not 1 <= start <= 65535 or count < 1:
+        raise ValueError("JBMCP_PORT_START must be 1–65535 and JBMCP_PORT_COUNT must be positive")
+    return range(start, min(start + count, 65536))
+
+
+_PORTS = _configured_ports()
+_PROBE_BATCH_SIZE = 220
+_HTTP_LIMITS = httpx.Limits(max_connections=_PROBE_BATCH_SIZE + 20, max_keepalive_connections=20)
 _HOST = os.environ.get("JBMCP_HOST", "127.0.0.1")
 _CACHE_PATH = Path(
     os.environ.get(
@@ -105,6 +125,17 @@ def _stream_url(port: int) -> str:
     return f"http://{_HOST}:{port}/stream"
 
 
+def _port_description() -> str:
+    if isinstance(_PORTS, range):
+        return f"{_PORTS.start}–{_PORTS.stop - 1}"
+    return ", ".join(map(str, _PORTS))
+
+
+def _port_batches() -> Iterator[range | tuple[int, ...]]:
+    for offset in range(0, len(_PORTS), _PROBE_BATCH_SIZE):
+        yield _PORTS[offset:offset + _PROBE_BATCH_SIZE]
+
+
 # ── Path normalisation ────────────────────────────────────────────────────────
 
 
@@ -124,7 +155,8 @@ def _load_cache() -> None:
         if _CACHE_PATH.exists():
             data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                _route_cache.update(data)
+                allowed = {_stream_url(port) for port in _PORTS}
+                _route_cache.update((key, url) for key, url in data.items() if url in allowed)
                 log.info("Loaded %d route(s) from %s", len(_route_cache), _CACHE_PATH)
     except Exception as exc:
         log.error("Cache load failed: %s", exc)
@@ -265,6 +297,23 @@ def _tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
+def _rpc_result(resp: httpx.Response) -> dict:
+    if "text/event-stream" in resp.headers.get("content-type", ""):
+        messages = _extract_sse(resp.text)
+    else:
+        raw = resp.json()
+        messages = raw if isinstance(raw, list) else [raw]
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if isinstance(msg.get("result"), dict):
+            return msg["result"]
+        if "error" in msg:
+            err = msg["error"]
+            raise RuntimeError(err.get("message", str(err)))
+    raise RuntimeError(f"No JSON-RPC result from {resp.url}")
+
+
 async def _initialize(url: str) -> None:
     """Run MCP initialize + initialized handshake; cache session ID if provided."""
     payload = {
@@ -281,6 +330,16 @@ async def _initialize(url: str) -> None:
         url, json=payload, headers={"Accept": "application/json, text/event-stream"}
     )
     resp.raise_for_status()
+    result = _rpc_result(resp)
+    info = result.get("serverInfo", {})
+    capabilities = result.get("capabilities", {})
+    if not (
+        isinstance(info, dict)
+        and isinstance(info.get("name"), str)
+        and isinstance(capabilities, dict)
+        and isinstance(capabilities.get("tools"), dict)
+    ):
+        raise ConnectionError(f"No MCP tool server at {url}")
     _session_ids[url] = resp.headers.get("Mcp-Session-Id", "")
 
     # Send initialized notification (fire-and-forget; response may be empty 202)
@@ -306,13 +365,11 @@ async def _post(
     if url not in _session_ids:
         try:
             await _initialize(url)
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            # Port unreachable — expected during startup probing of dead ports.
-            # Do NOT mark url as initialized — allows re-init on the next call
-            # so IDEs that start up after the router can be discovered later.
-            log.debug("initialize at %s unreachable: %s", url, exc)
-        except Exception as exc:
-            log.warning("initialize at %s failed unexpectedly: %s", url, exc)
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(f"IDE at {url} timed out during initialization") from exc
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            # Do not send tool arguments to a failed handshake. Retry on the next discovery.
+            raise ConnectionError(f"Cannot initialize {url}: {exc}") from exc
 
     payload = {"jsonrpc": "2.0", "id": _next_id(), "method": method, "params": params}
     try:
@@ -343,21 +400,7 @@ async def _post(
 
     resp.raise_for_status()
 
-    ct = resp.headers.get("content-type", "")
-    if "text/event-stream" in ct:
-        messages = _extract_sse(resp.text)
-    else:
-        raw = resp.json()
-        messages = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-
-    for msg in messages:
-        if "result" in msg:
-            return msg["result"]
-        if "error" in msg:
-            err = msg["error"]
-            raise RuntimeError(err.get("message", str(err)))
-
-    raise RuntimeError(f"No JSON-RPC result from {url}: {resp.text[:300]}")
+    return _rpc_result(resp)
 
 
 # ── IDE discovery ─────────────────────────────────────────────────────────────
@@ -473,17 +516,11 @@ async def _discover_ide(project_path: str) -> str | None:
         url = _stream_url(port)
         return url, await _project_matches_at(url, normalized)
 
-    results = await asyncio.gather(
-        *(probe(p) for p in range(_PORT_START, _PORT_START + _PORT_COUNT)),
-        return_exceptions=True,
-    )
-    for item in results:
-        if isinstance(item, BaseException):
-            continue
-        url, matched = item
-        if matched:
-            log.info("Discovered %s → %s", normalized, url)
-            return url
+    for batch in _port_batches():
+        for url, matched in await asyncio.gather(*(probe(p) for p in batch)):
+            if matched:
+                log.info("Discovered %s → %s", normalized, url)
+                return url
     return None
 
 
@@ -507,7 +544,7 @@ async def _route(project_path: str) -> str:
     if url is None:
         raise RuntimeError(
             f"No JetBrains IDE found for project: {normalized}\n"
-            f"Scanned {_PORT_COUNT} port(s) starting at {_PORT_START}. "
+            f"Checked ports {_port_description()}. "
             "Is the IDE running with its built-in MCP server enabled?"
         )
     _route_cache[normalized] = url
@@ -529,8 +566,7 @@ async def handle_list_tools() -> list[types.Tool]:
     the coding agent can see and invoke all available tools regardless of which
     IDE happens to respond first.
 
-    All candidate ports are probed concurrently to avoid sequential timeouts on
-    dead ports (each dead port takes ~2 s on Windows; sequential × 8 dead = 16+ s).
+    Probe concurrently in bounded batches, preserving configured port order.
     """
     seen: dict[str, types.Tool] = {}  # name → Tool (first schema wins for duplicates)
 
@@ -548,10 +584,9 @@ async def handle_list_tools() -> list[types.Tool]:
             log.warning("tools/list at port %d failed unexpectedly: %s", port, exc)
             return []
 
-    all_results = await asyncio.gather(
-        *(_fetch_from(p) for p in range(_PORT_START, _PORT_START + _PORT_COUNT)),
-        return_exceptions=False,
-    )
+    all_results = []
+    for batch in _port_batches():
+        all_results.extend(await asyncio.gather(*(_fetch_from(p) for p in batch)))
     for tools in all_results:
         for t in tools:
             name = t["name"]
@@ -566,7 +601,7 @@ async def handle_list_tools() -> list[types.Tool]:
 
     if not seen:
         raise RuntimeError(
-            f"No JetBrains IDE found in ports {_PORT_START}–{_PORT_START + _PORT_COUNT - 1}. "
+            f"No JetBrains IDE found in ports {_port_description()}. "
             "Start an IDE with MCP server enabled."
         )
     log.info("Returning %d tools (union of all responding IDEs)", len(seen))
@@ -622,7 +657,7 @@ async def handle_call_tool(
 async def _run() -> None:
     global _http
     _load_cache()
-    _http = httpx.AsyncClient(timeout=_timeout())
+    _http = httpx.AsyncClient(timeout=_timeout(), limits=_HTTP_LIMITS)
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(
