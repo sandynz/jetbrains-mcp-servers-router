@@ -200,8 +200,7 @@ def _save_cache() -> None:
 _http: httpx.AsyncClient  # initialised in _run()
 _req_id = 0
 _session_ids: dict[str, str] = {}  # IDE URL → Mcp-Session-Id (empty string = none)
-_millisecond_timeout_tools: set[str] = set()
-_ambiguous_timeout_tools: set[str] = set()
+_timeout_is_ms: dict[str, bool] = {}  # Last successful tools/list; False means ambiguous.
 
 
 def _next_id() -> int:
@@ -271,36 +270,18 @@ def _has_millisecond_timeout(schema: dict[str, Any]) -> bool | None:
     return has_numeric_type and mentions_milliseconds
 
 
-def _remember_tool_timeout_semantics(name: str, schema: dict[str, Any]) -> None:
-    has_millisecond_timeout = _has_millisecond_timeout(schema)
-    if has_millisecond_timeout is None:
-        return
-    if has_millisecond_timeout:
-        if name not in _ambiguous_timeout_tools:
-            _millisecond_timeout_tools.add(name)
-        return
-    _millisecond_timeout_tools.discard(name)
-    if name not in _ambiguous_timeout_tools:
-        log.warning(
-            "Tool %s has a timeout argument with unclear semantics; "
-            "router will not derive HTTP read timeout from it. schema=%s",
-            name,
-            json.dumps(schema.get("properties", {}).get("timeout"), ensure_ascii=False),
-        )
-    _ambiguous_timeout_tools.add(name)
-
-
 def _resolve_tool_read_timeout(name: str, args: dict[str, Any]) -> float | None | object:
     if type(args.get("timeout")) not in (int, float):
         return _TIMEOUT_UNSET
-    if name in _ambiguous_timeout_tools:
+    unit_is_ms = _timeout_is_ms.get(name)
+    if unit_is_ms is False:
         log.warning(
             "Tool %s timeout argument is not known to be milliseconds; "
             "using default router HTTP read timeout",
             name,
         )
         return _TIMEOUT_UNSET
-    if name not in _millisecond_timeout_tools:
+    if unit_is_ms is None:
         log.warning(
             "Tool %s provided timeout before its schema was classified; "
             "using default router HTTP read timeout",
@@ -488,25 +469,6 @@ def _project_paths_from_result(result: dict[str, Any]) -> list[str]:
     return paths
 
 
-async def _project_paths_at(url: str) -> list[str]:
-    """Return normalised project paths open in the IDE at ``url``, or [] on failure.
-
-    When ``get_repositories`` is called without ``projectPath`` the IDE returns
-    ``isError: true`` but still reports the open-project list. Newer IDE builds may
-    use ``structuredContent.projects``; some builds embed the same JSON after the
-    ``Currently open projects:`` marker in ``content[0].text``.
-    """
-    try:
-        result = await _post(url, "tools/call", {"name": "get_repositories", "arguments": {}})
-        return _project_paths_from_result(result)
-    except (ConnectionError, TimeoutError) as exc:
-        log.debug("get_repositories at %s unreachable: %s", url, exc)
-        return []
-    except Exception as exc:
-        log.warning("get_repositories at %s failed unexpectedly: %s", url, exc)
-        return []
-
-
 class _Match(Enum):
     MATCH = auto()
     MISMATCH = auto()
@@ -632,7 +594,9 @@ async def handle_list_tools() -> list[types.Tool]:
 
     Probe concurrently in bounded batches, preserving configured port order.
     """
-    seen: dict[str, types.Tool] = {}  # name → Tool (first schema wins for duplicates)
+    global _timeout_is_ms
+    timeout_is_ms: dict[str, bool] = {}
+    seen: dict[str, tuple[int, types.Tool]] = {}
 
     async def _fetch_from(port: int) -> list[dict]:
         url = _stream_url(port)
@@ -648,28 +612,37 @@ async def handle_list_tools() -> list[types.Tool]:
             log.warning("tools/list at port %d failed unexpectedly: %s", port, exc)
             return []
 
-    all_results = []
     for batch in _port_batches():
-        all_results.extend(await asyncio.gather(*(_fetch_from(p) for p in batch)))
-    for tools in all_results:
-        for t in tools:
-            name = t["name"]
-            input_schema = _tool_schema(t.get("inputSchema"))
-            _remember_tool_timeout_semantics(name, input_schema)
-            if name not in seen:
-                seen[name] = types.Tool(
-                    name=name,
-                    description=t.get("description", ""),
-                    inputSchema=input_schema,
-                )
+        results = await asyncio.gather(*(_fetch_from(p) for p in batch))
+        for port, tools in zip(batch, results):
+            for t in tools:
+                name = t["name"]
+                schema = _tool_schema(t.get("inputSchema"))
+                # Any unclear unit overrides clear ones, regardless of port order.
+                is_ms = _has_millisecond_timeout(schema)
+                if is_ms is not None:
+                    timeout_is_ms[name] = is_ms and timeout_is_ms.get(name, True)
+                if name in seen:
+                    first_port, first = seen[name]
+                    if first.inputSchema != schema:
+                        log.debug("Different inputSchema for %s: keeping port %d over %d",
+                                  name, first_port, port)
+                    continue
+                tool = types.Tool(name=name, description=t.get("description", ""), inputSchema=schema)
+                seen[name] = (port, tool)
 
     if not seen:
         raise RuntimeError(
             f"No JetBrains IDE found in ports {_port_description()}. "
             "Start an IDE with MCP server enabled."
         )
+    # Publish the complete snapshot only after discovery and validation succeed.
+    for name, is_ms in timeout_is_ms.items():
+        if not is_ms and _timeout_is_ms.get(name) is not False:
+            log.warning("Tool %s has unclear timeout units; using default HTTP read timeout", name)
+    _timeout_is_ms = timeout_is_ms
     log.info("Returning %d tools (union of all responding IDEs)", len(seen))
-    return list(seen.values())
+    return [tool for _, tool in seen.values()]
 
 
 @server.call_tool()

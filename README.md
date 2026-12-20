@@ -147,12 +147,22 @@ For example, `execute_run_configuration(timeout=1200000)` gives the router a rea
 
 If a future JetBrains tool adds a `timeout` argument with unclear units or semantics, the router logs a warning and keeps using the default `JBMCP_READ_TIMEOUT` instead of deriving a read timeout from it.
 
+Each successful tool list refresh recalculates timeout units from the returned definitions. If any IDE reports an unclear `timeout` unit for a shared tool, the router uses the default read timeout. Millisecond conversion resumes after a successful refresh without the conflicting definition. A failed refresh preserves the last valid classification.
+
 ## How Routing Works
 
 1. **Tool list** — `tools/list` checks all candidate ports and combines the tools from responding IDEs.
 2. **Project routing** — Each lookup validates the cached IDE first, then checks IDEs with established MCP sessions, then the remaining ports. Within each group, the first match in configured port order wins. Each port is checked once per lookup.
 3. **Concurrent calls** — Overlapping requests for the same project share one lookup. Tool calls still run independently. Once the lookup finishes, the next request validates the route again.
 4. **Invalidation** — An explicit project rejection invalidates the mapping. If the IDE is temporarily unavailable and no other IDE confirms ownership, the router keeps the mapping and returns an error without forwarding the call.
+
+### Starting in a subdirectory
+
+Suppose PyCharm opens `/work/api` and your agent starts the router in `/work/api/src`. With no `projectPath` or `JBMCP_DEFAULT_PROJECT`, the router passes `/work/api/src` to the IDE for both validation and the tool call. The IDE decides whether to accept it. The router does not walk up the directory tree. If the IDE rejects the subdirectory, specify the project root explicitly.
+
+### Tools with the same name
+
+The first definition in configured port order supplies the description and input schema. If another IDE reports a different `inputSchema`, set `JBMCP_DEBUG=1` to see the tool name and both ports. Schema differences do not change project routing or rename tools.
 
 ## Cache and logs
 

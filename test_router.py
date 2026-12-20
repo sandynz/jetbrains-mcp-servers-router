@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -56,8 +57,7 @@ def make_tool_resp(text="ok", url="http://test"):
 def reset():
     router._route_cache.clear()
     router._session_ids.clear()
-    router._millisecond_timeout_tools.clear()
-    router._ambiguous_timeout_tools.clear()
+    router._timeout_is_ms.clear()
     router._req_id = 0
 
 def make_mock(seq):
@@ -229,57 +229,35 @@ async def t6_no_infinite_retry():
         print(f"  {P} second RemoteProtocolError -> ConnectionError (no infinite loop)\n")
 
 
-# ── T7: dead port (ConnectError) is skipped in _project_paths_at ─────────────
 async def t7_dead_port():
-    print("T7: dead port -> _project_paths_at returns []")
+    print("T7: a dead port is unavailable and leaves no session")
     reset()
-    url = "http://127.0.0.1:9991/stream"
-    mock, _ = make_mock([httpx.ConnectError("refused", request=req(9991))])
-    router._http = mock
-
-    paths = await router._project_paths_at(url)
-    mock.post.assert_awaited_once()
-    assert paths == [], f"expected [], got {paths}"
-    assert url not in router._session_ids, "dead port should NOT be in _session_ids (allows re-init later)"
-    print(f"  {P} ConnectError -> empty list, no exception raised")
-    print(f"  {P} dead port NOT added to _session_ids (re-init allowed on next call)\n")
+    url = router._stream_url(9991)
+    router._http, _ = make_mock([httpx.ConnectError("refused", request=req(9991))])
+    assert await router._project_matches_at(url, ".") is router._Match.UNAVAILABLE
+    router._http.post.assert_awaited_once()
+    assert url not in router._session_ids
 
 
-# ── T11: previously-dead port starts up -> re-init succeeds on next call ──────
 async def t11_late_start_ide():
-    print("T11: IDE starts after router -> re-init on next _project_paths_at call")
+    print("T11: a newly started IDE is retried on the next lookup")
     reset()
-    url = "http://127.0.0.1:9980/stream"
-    project = _fake_path("project_a")
-
-    ide_result = {"structuredContent": {"projects": [{"path": project}]}}
-    mock, _ = make_mock([
+    url = router._stream_url(9980)
+    router._http, _ = make_mock([
         httpx.ConnectTimeout("not yet", request=req(9980)),
         *init_seq("late-s"),
-        make_json_resp(ide_result),
+        make_tool_resp(),
     ])
-    router._http = mock
-
-    # First call: IDE dead -> returns []
-    paths1 = await router._project_paths_at(url)
-    assert paths1 == [], f"expected [], got {paths1}"
-    assert url not in router._session_ids, "should not be in _session_ids after failed init"
-    print(f"  {P} first call (IDE dead): returned []")
-
-    # Second call: IDE now alive -> init succeeds, returns project
-    paths2 = await router._project_paths_at(url)
-    norm = router._norm(project)
-    assert norm in paths2, f"{norm} not in {paths2}"
-    assert router._session_ids.get(url) == "late-s"
-    print(f"  {P} second call (IDE alive): re-init succeeded, project found")
-    print(f"  {P} session ID 'late-s' correctly stored\n")
+    assert await router._project_matches_at(url, ".") is router._Match.UNAVAILABLE
+    assert url not in router._session_ids
+    assert await router._project_matches_at(url, ".") is router._Match.MATCH
+    assert router._session_ids[url] == "late-s"
 
 
-# ── T8: _project_paths_at parses structuredContent.projects ──────────────────
-async def t8_structured_content():
-    print("T8: _project_paths_at parses structuredContent.projects (isError=true case)")
+# ── T8: _project_paths_from_result parses structuredContent.projects ──────────────────
+def t8_structured_content():
+    print("T8: _project_paths_from_result parses structuredContent.projects (isError=true case)")
     reset()
-    url = "http://127.0.0.1:9990/stream"
     ide_result = {
         "isError": True,
         "content": [{"type": "text", "text": "Unable to determine..."}],
@@ -288,21 +266,16 @@ async def t8_structured_content():
             {"path": _fake_path("project_b")},
         ]},
     }
-    seq = [*init_seq(), make_json_resp(ide_result)]
-    mock, _ = make_mock(seq)
-    router._http = mock
-
-    paths = await router._project_paths_at(url)
+    paths = router._project_paths_from_result(ide_result)
     assert router._norm(_fake_path("project_a")) in paths
     assert router._norm(_fake_path("project_b")) in paths
     print(f"  {P} extracted {len(paths)} paths, both present\n")
 
 
-# ── T19: _project_paths_at parses embedded Currently open projects JSON ──────
-async def t19_embedded_open_projects_text():
-    print("T19: _project_paths_at parses embedded Currently open projects JSON")
+# ── T19: _project_paths_from_result parses embedded Currently open projects JSON ──────
+def t19_embedded_open_projects_text():
+    print("T19: _project_paths_from_result parses embedded Currently open projects JSON")
     reset()
-    url = "http://127.0.0.1:9979/stream"
     project_a = _fake_path("project_a")
     project_b = _fake_path("project_b")
     open_projects = json.dumps(
@@ -320,11 +293,7 @@ async def t19_embedded_open_projects_text():
             }
         ],
     }
-    seq = [*init_seq(), make_json_resp(ide_result)]
-    mock, _ = make_mock(seq)
-    router._http = mock
-
-    paths = await router._project_paths_at(url)
+    paths = router._project_paths_from_result(ide_result)
     assert router._norm(project_a) in paths
     assert router._norm(project_b) in paths
     print(f"  {P} extracted {len(paths)} embedded paths, both present\n")
@@ -490,8 +459,7 @@ async def t15_tool_list_records_timeout_semantics():
 
     try:
         tools = await router.handle_list_tools()
-        assert "execute_run_configuration" in router._millisecond_timeout_tools
-        assert "execute_run_configuration" not in router._ambiguous_timeout_tools
+        assert router._timeout_is_ms == {"execute_run_configuration": True}
         assert tools[0].inputSchema == tool_schema
         assert list(tools[0].inputSchema["properties"]) == ["timeout"]
         print(f"  {P} records millisecond timeout and leaves IDE schema unchanged\n")
@@ -506,7 +474,7 @@ async def t16_tool_timeout_drives_router_timeout():
     reset()
     url = "http://127.0.0.1:9968/stream"
     router._session_ids[url] = "s1"
-    router._millisecond_timeout_tools.add("execute_run_configuration")
+    router._timeout_is_ms["execute_run_configuration"] = True
     old_route = router._route
     calls = []
 
@@ -542,7 +510,7 @@ async def t17_ambiguous_timeout_uses_default():
     reset()
     url = "http://127.0.0.1:9967/stream"
     router._session_ids[url] = "s1"
-    router._ambiguous_timeout_tools.add("future_tool")
+    router._timeout_is_ms["future_tool"] = False
     old_route = router._route
     calls = []
 
@@ -576,7 +544,7 @@ async def t18_zero_tool_timeout():
     reset()
     url = "http://127.0.0.1:9966/stream"
     router._session_ids[url] = "s1"
-    router._millisecond_timeout_tools.add("execute_run_configuration")
+    router._timeout_is_ms["execute_run_configuration"] = True
     old_route = router._route
     calls = []
 
@@ -1023,6 +991,131 @@ async def t41_timings():
     reset()
 
 
+def timeout_tool(unit="milliseconds", name="build"):
+    return {"name": name, "inputSchema": {
+        "type": "object",
+        "properties": {"timeout": {"type": "integer", "description": f"Timeout in {unit}"}},
+    }}
+
+
+async def refresh(*catalogs):
+    ports = tuple(range(9901, 9901 + len(catalogs)))
+    responses = {router._stream_url(p): tools for p, tools in zip(ports, catalogs)}
+
+    async def post(url, method, params):
+        assert method == "tools/list"
+        tools = responses[url]
+        if tools is None:
+            raise ConnectionError("offline")
+        return {"tools": tools}
+
+    with patch.object(router, "_PORTS", ports), patch.object(router, "_post", post):
+        return await router.handle_list_tools()
+
+
+async def t42_timeout_refresh():
+    print("T42: timeout ambiguity is order-independent and clears when the conflicting IDE leaves")
+    reset()
+    clear, unclear = timeout_tool(), timeout_tool("seconds")
+    for first, second in [(clear, unclear), (unclear, clear)]:
+        await refresh([first], [second])
+        assert router._resolve_tool_read_timeout("build", {"timeout": 1000}) is router._TIMEOUT_UNSET
+        await refresh([clear], None)
+        assert router._resolve_tool_read_timeout("build", {"timeout": 1000}) == 1 + router._TIMEOUT_GRACE_SECONDS
+
+
+async def t43_disappearing_timeouts():
+    print("T43: a successful refresh drops removed tools and removed timeout arguments")
+    reset()
+    await refresh([timeout_tool(), timeout_tool("seconds", "removed")])
+    assert router._timeout_is_ms == {"build": True, "removed": False}
+    await refresh([{"name": "build"}])
+    assert router._timeout_is_ms == {}
+
+
+async def t44_failed_refresh():
+    print("T44: offline, empty and malformed refreshes leave the last valid snapshot intact")
+    reset()
+    await refresh([timeout_tool()])
+    for catalog in (None, [], [timeout_tool("seconds"), {}]):
+        try:
+            await refresh(catalog)
+        except (KeyError, RuntimeError):
+            pass
+        else:
+            raise AssertionError("Expected a failed refresh")
+        assert router._timeout_is_ms == {"build": True}
+
+
+async def t45_schema_diagnostics():
+    print("T45: cross-batch schema differences log only tool and ports, first definition wins")
+    reset()
+    a = {"name": "read_file", "inputSchema": {"type": "object", "properties": {}}}
+    b = {"name": "read_file", "inputSchema": {"type": "object", "description": "other schema"}}
+    with (
+        patch.object(router, "_PROBE_BATCH_SIZE", 1),
+        patch.object(router.log, "debug") as debug,
+        patch.object(router.log, "warning") as warning,
+    ):
+        tools = await refresh([a], [a], [b])
+        assert len(tools) == 1 and tools[0].inputSchema == a["inputSchema"]
+        debug.assert_called_once()
+        fmt, *args = debug.call_args.args
+        message = fmt % tuple(args)
+        assert all(x in message for x in ("read_file", "9901", "9903"))
+        assert "other schema" not in message
+        warning.assert_not_called()
+        assert (await refresh([b], [a]))[0].inputSchema == b["inputSchema"]
+
+
+async def t46_subdirectory():
+    print("T46: validate and forward the original subdirectory for CWD, env and explicit paths")
+    reset()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        child = root / "src" / "nested"
+        child.mkdir(parents=True)
+        with (
+            chdir(child),
+            patch.dict(os.environ, {"JBMCP_DEFAULT_PROJECT": ""}),
+            patch.object(router, "_PORTS", (9901,)),
+            patch.object(router, "_save_cache"),
+            patch.object(router, "_post", return_value={"content": []}) as post,
+        ):
+            for default, args, expected in [
+                ("", {}, child),
+                (str(root), {}, root),
+                (str(root), {"projectPath": str(child)}, child),
+            ]:
+                os.environ["JBMCP_DEFAULT_PROJECT"] = default
+                await router.handle_call_tool("read_file", args)
+                probe, tool = [c.args[2] for c in post.await_args_list]
+                assert probe == {"name": "get_repositories", "arguments": {"projectPath": router._norm(str(expected))}}
+                assert tool == {"name": "read_file", "arguments": {"projectPath": str(expected)}}
+                post.reset_mock()
+    reset()
+
+
+async def t47_rejected_subdirectory():
+    print("T47: a rejection never triggers an implicit retry against a parent directory")
+    reset()
+    child = str(Path(_fake_path("project")) / "src")
+    with (
+        patch.object(router, "_PORTS", (9901,)),
+        patch.object(router, "_post", return_value={"isError": True, "structuredContent": {
+            "projects": [{"path": _fake_path("project")}],
+        }}) as post,
+    ):
+        try:
+            await router.handle_call_tool("read_file", {"projectPath": child})
+        except RuntimeError as exc:
+            assert "No JetBrains IDE found" in str(exc)
+        else:
+            raise AssertionError("Unexpected parent fallback")
+        post.assert_awaited_once()
+        assert post.await_args.args[2]["arguments"]["projectPath"] == router._norm(child)
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
@@ -1034,8 +1127,8 @@ async def run():
     await t5_404_retry()
     await t6_no_infinite_retry()
     await t7_dead_port()
-    await t8_structured_content()
-    await t19_embedded_open_projects_text()
+    t8_structured_content()
+    t19_embedded_open_projects_text()
     await t9_cache_hit()
     await t10_cache_stale()
     await t11_late_start_ide()
@@ -1066,8 +1159,14 @@ async def run():
     await t39_parallel_projects()
     t40_atomic_failure()
     await t41_timings()
+    await t42_timeout_refresh()
+    await t43_disappearing_timeouts()
+    await t44_failed_refresh()
+    await t45_schema_diagnostics()
+    await t46_subdirectory()
+    await t47_rejected_subdirectory()
     print("=" * 55)
-    print("All 41 tests PASSED \u2705")
+    print("All 47 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
