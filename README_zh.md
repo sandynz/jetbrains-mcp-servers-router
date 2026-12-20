@@ -1,5 +1,6 @@
 # JetBrains MCP Servers Router
 
+[![CI](https://github.com/sandynz/jetbrains-mcp-servers-router/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sandynz/jetbrains-mcp-servers-router/actions/workflows/ci.yml)
 [![PyPI 版本](https://img.shields.io/pypi/v/jetbrains-mcp-servers-router)](https://pypi.org/project/jetbrains-mcp-servers-router/)
 [![PyPI 下载统计](https://img.shields.io/badge/downloads-PyPI%20Stats-blue)](https://pypistats.org/packages/jetbrains-mcp-servers-router)
 [![MCP 官方注册中心版本](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0.1%2Fservers%2Fio.github.sandynz%252Fjetbrains-mcp-servers-router%2Fversions%2Flatest&query=%24.server.version&label=MCP%20Registry&color=blue&prefix=v)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.sandynz%2Fjetbrains-mcp-servers-router/versions/latest)

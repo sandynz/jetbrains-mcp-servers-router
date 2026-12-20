@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }} / MCP ${{ matrix.sdk }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.11", sdk: "1.27.1" }
+          - { os: ubuntu-latest, python: "3.12", sdk: "latest v1" }
+          - { os: ubuntu-latest, python: "3.13", sdk: "latest v1" }
+          - { os: ubuntu-latest, python: "3.14", sdk: "latest v1" }
+          - { os: windows-latest, python: "3.12", sdk: "latest v1" }
+          - { os: macos-latest, python: "3.12", sdk: "latest v1" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test minimum SDK
+        if: matrix.sdk != 'latest v1'
+        run: uv run --python ${{ matrix.python }} --with "mcp==${{ matrix.sdk }}" test_router.py
+      - name: Test latest compatible SDK
+        if: matrix.sdk == 'latest v1'
+        run: uv run --python ${{ matrix.python }} --refresh-package mcp test_router.py
+
+  package:
+    name: Metadata, distributions and stdio
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv run --no-project --python 3.12 python scripts/check_metadata.py
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - run: uv run --no-project --python 3.12 python scripts/smoke_test.py
