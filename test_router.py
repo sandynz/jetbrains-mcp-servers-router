@@ -702,6 +702,110 @@ def t23_storage_paths():
                 handler.close()
 
 
+async def t24_tool_result():
+    print("T24: preserve MCP errors, metadata, structured data and mixed content")
+    reset()
+    payload = {
+        "isError": True,
+        "_meta": {"trace": "test"},
+        "structuredContent": {"code": 1},
+        "content": [
+            {"type": "text", "text": "Failed", "_meta": {"line": 2}},
+            {"type": "image", "data": "YQ==", "mimeType": "image/png"},
+            {"type": "resource", "resource": {"uri": "file:///test.txt", "text": "details"}},
+        ],
+    }
+    # Exercise the SDK's registered handler, including its result normalization.
+    request = router.types.CallToolRequest(
+        params=router.types.CallToolRequestParams(name="example", arguments={})
+    )
+    handler = router.server.request_handlers[router.types.CallToolRequest]
+    with (
+        patch.object(router, "_route", AsyncMock(return_value="mock")),
+        patch.object(router, "_post", AsyncMock(return_value=payload)),
+        patch.object(router.server, "_get_cached_tool_definition", AsyncMock(return_value=None)),
+    ):
+        response = await handler(request)
+        assert response.model_dump(mode="json", by_alias=True, exclude_none=True) == payload
+
+
+async def t25_structured_only():
+    print("T25: structured-only results retain a text fallback")
+    payload = {"structuredContent": {"count": 2}}
+    with (
+        patch.object(router, "_route", AsyncMock(return_value="mock")),
+        patch.object(router, "_post", AsyncMock(return_value=payload)),
+    ):
+        result = await router.handle_call_tool("example", {})
+        assert result.structuredContent == {"count": 2}
+        assert json.loads(result.content[0].text) == payload
+
+
+async def t26_concurrent_stale_route():
+    print("T26: concurrent calls replace a stale route only once")
+    reset()
+    project = router._norm(_fake_path("stale"))
+    router._route_cache[project] = "old"
+
+    async def matches(url, path):
+        await asyncio.sleep(0)
+        return url == "new"
+
+    async def discover(path):
+        await asyncio.sleep(0)
+        return "new"
+
+    with (
+        patch.object(router, "_project_matches_at", matches),
+        patch.object(router, "_discover_ide", side_effect=discover) as discovery,
+        patch.object(router, "_save_cache"),
+    ):
+        results = await asyncio.gather(router._route(project), router._route(project))
+        assert results == ["new", "new"]
+        assert router._route_cache[project] == "new"
+        discovery.assert_awaited_once_with(project)
+    reset()
+
+
+async def t27_no_tool_replay():
+    print("T27: never replay a potentially side-effecting call")
+    url = router._stream_url(9994)
+    for failure in (httpx.RemoteProtocolError("lost response"), make_404()):
+        reset()
+        router._session_ids[url] = "old"
+        router._http, calls = make_mock([failure])
+        try:
+            await router._post(url, "tools/call", {"name": "execute_terminal_command", "arguments": {}})
+        except ConnectionError as exc:
+            assert "before retrying" in str(exc)
+        else:
+            raise AssertionError("Expected an uncertain tool outcome")
+        assert calls[0] == 1 and url not in router._session_ids
+
+
+async def t28_discovery_retry():
+    print("T28: get_repositories can still retry once")
+    url = router._stream_url(9994)
+    for failure in (httpx.RemoteProtocolError("lost response"), make_404()):
+        reset()
+        router._session_ids[url] = "old"
+        router._http, calls = make_mock([failure, *init_seq("new"), make_tool_resp()])
+        assert await router._project_matches_at(url, _fake_path("project"))
+        assert calls[0] == 4 and router._session_ids[url] == "new"
+    reset()
+
+
+async def t29_identity():
+    print("T29: IDE handshake uses the server name and version")
+    reset()
+    router._http, _ = make_mock(init_seq())
+    with patch.object(router, "_VERSION", "9.8.7"):
+        await router._initialize(router._stream_url(9994))
+    info = router._http.post.await_args_list[0].kwargs["json"]["params"]["clientInfo"]
+    assert info == {"name": router.server.name, "version": "9.8.7"}
+    reset()
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
@@ -727,8 +831,14 @@ async def run():
     t20_ports()
     await t21_failed_handshake()
     await t22_multi_ide()
+    await t24_tool_result()
+    await t25_structured_only()
+    await t26_concurrent_stale_route()
+    await t27_no_tool_replay()
+    await t28_discovery_retry()
+    await t29_identity()
     print("=" * 55)
-    print("All 23 tests PASSED \u2705")
+    print("All 29 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

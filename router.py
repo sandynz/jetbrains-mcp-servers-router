@@ -46,11 +46,18 @@ from collections.abc import Iterator
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+
+_PACKAGE = "jetbrains-mcp-servers-router"
+try:
+    _VERSION = version(_PACKAGE)
+except PackageNotFoundError:  # Standalone execution via uv run router.py
+    _VERSION = "dev"
 
 log = logging.getLogger(__name__)
 
@@ -326,7 +333,7 @@ async def _initialize(url: str) -> None:
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "jetbrains-mcp-router", "version": "0.1.0"},
+            "clientInfo": {"name": _PACKAGE, "version": _VERSION},
         },
     }
     resp = await _http.post(
@@ -364,7 +371,10 @@ async def _post(
     read_timeout: float | None | object = _TIMEOUT_UNSET,
     _retry: bool = True,
 ) -> dict:
-    """POST a JSON-RPC request; auto-initialises session and retries once on stale."""
+    """Only replay discovery requests. Other tools may already have run."""
+    can_retry = _retry and (
+        method == "tools/list" or (method == "tools/call" and params.get("name") == "get_repositories")
+    )
     if url not in _session_ids:
         try:
             await _initialize(url)
@@ -380,26 +390,27 @@ async def _post(
             url, json=payload, headers=_build_headers(url), timeout=_timeout(read_timeout)
         )
     except httpx.RemoteProtocolError as exc:
-        # Stale keepalive connection (IDE closed it while router was idle).
-        # httpx removes the dead connection from its pool; reinitialise and retry once.
-        if _retry:
+        _session_ids.pop(url, None)
+        if can_retry:
             log.warning("Stale connection to %s (%s); reinitialising and retrying", url, exc)
-            _session_ids.pop(url, None)
             return await _post(
                 url, method, params, read_timeout=read_timeout, _retry=False
             )
-        raise ConnectionError(f"IDE at {url} protocol error: {exc}") from exc
+        raise ConnectionError(
+            f"IDE at {url} protocol error: {exc}. Outcome unknown; check before retrying."
+        ) from exc
     except httpx.ConnectError as exc:
         raise ConnectionError(f"IDE at {url} unreachable: {exc}") from exc
     except httpx.TimeoutException as exc:
         log.warning("IDE at %s timed out while handling %s: %s", url, method, exc)
         raise TimeoutError(f"IDE at {url} timed out while handling {method}: {exc}") from exc
 
-    if resp.status_code == 404 and _retry:
-        # Session expired (IDE restarted); reinitialise and retry once
-        log.warning("Session at %s expired (404); reinitialising", url)
+    if resp.status_code == 404:
         _session_ids.pop(url, None)
-        return await _post(url, method, params, read_timeout=read_timeout, _retry=False)
+        if can_retry:
+            log.warning("Session at %s expired (404); reinitialising", url)
+            return await _post(url, method, params, read_timeout=read_timeout, _retry=False)
+        raise ConnectionError(f"IDE at {url} returned 404. Check the project and session before retrying.")
 
     resp.raise_for_status()
 
@@ -527,10 +538,19 @@ async def _discover_ide(project_path: str) -> str | None:
     return None
 
 
+# Keep a lock only while callers are resolving the same project.
+_route_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 async def _route(project_path: str) -> str:
     """Return the IDE URL for ``project_path``, using the cache when valid."""
     normalized = _norm(project_path)
 
+    async with _route_locks.setdefault(normalized, asyncio.Lock()):
+        return await _resolve_route(normalized)
+
+
+async def _resolve_route(normalized: str) -> str:
     if normalized in _route_cache:
         url = _route_cache[normalized]
         if await _project_matches_at(url, normalized):
@@ -556,12 +576,6 @@ async def _route(project_path: str) -> str:
 
 
 # ── MCP server ────────────────────────────────────────────────────────────────
-
-_PACKAGE = "jetbrains-mcp-servers-router"
-try:
-    _VERSION = version(_PACKAGE)
-except PackageNotFoundError:  # Standalone execution via uv run router.py
-    _VERSION = "dev"
 
 server = Server(_PACKAGE, version=_VERSION)
 
@@ -621,7 +635,7 @@ async def handle_list_tools() -> list[types.Tool]:
 async def handle_call_tool(
     name: str,
     arguments: dict[str, Any] | None,
-) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
+) -> types.CallToolResult:
     """Route a tool call to the IDE that owns the resolved ``projectPath``."""
     args = dict(arguments or {})
 
@@ -641,23 +655,10 @@ async def handle_call_tool(
         url, "tools/call", {"name": name, "arguments": args}, read_timeout=read_timeout
     )
 
-    items: list[types.TextContent | types.ImageContent | types.EmbeddedResource] = []
-    for item in result.get("content", []):
-        t = item.get("type")
-        if t == "text":
-            items.append(types.TextContent(type="text", text=item["text"]))
-        elif t == "image":
-            items.append(
-                types.ImageContent(
-                    type="image",
-                    data=item["data"],
-                    mimeType=item.get("mimeType", "image/png"),
-                )
-            )
-    if not items:
-        # Fallback: wrap entire result as JSON text
-        items.append(types.TextContent(type="text", text=json.dumps(result)))
-    return items
+    # Some IDE responses omit content when only structured data is available.
+    if "content" not in result:
+        result = {**result, "content": [{"type": "text", "text": json.dumps(result)}]}
+    return types.CallToolResult.model_validate(result)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
