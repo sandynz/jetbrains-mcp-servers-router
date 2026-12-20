@@ -22,7 +22,7 @@ Environment variables
 JBMCP_PORT_START       First port to probe  (default: 64342)
 JBMCP_PORT_COUNT       Number of ports      (default: 220)
 JBMCP_HOST             IDE host             (default: 127.0.0.1)
-JBMCP_CACHE            Cache file path      (default: ~/.jetbrains-mcp-router/cache.json)
+JBMCP_CACHE            Cache file path      (default: ~/.jetbrains-mcp-servers-router/cache.json)
 JBMCP_DEFAULT_PROJECT  Fallback project when no projectPath in args and CWD unknown
 JBMCP_CONNECT_TIMEOUT  HTTP connect timeout in seconds (default: 1.5)
 JBMCP_READ_TIMEOUT     HTTP read timeout in seconds; 0/none disables it (default: 60)
@@ -31,7 +31,7 @@ JBMCP_POOL_TIMEOUT     HTTP pool timeout in seconds (default: 5)
 JBMCP_TIMEOUT_GRACE    Extra seconds added when deriving router timeout from tool timeout
                          (default: 5)
 JBMCP_DEBUG            Set to 1 to include DEBUG messages on stderr
-JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-router/router.log);
+JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-servers-router/router.log);
                          set to empty string to disable file logging
 """
 
@@ -43,6 +43,7 @@ import logging
 import os
 import sys
 from collections.abc import Iterator
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -77,12 +78,14 @@ _PORTS = _configured_ports()
 _PROBE_BATCH_SIZE = 220
 _HTTP_LIMITS = httpx.Limits(max_connections=_PROBE_BATCH_SIZE + 20, max_keepalive_connections=20)
 _HOST = os.environ.get("JBMCP_HOST", "127.0.0.1")
-_CACHE_PATH = Path(
-    os.environ.get(
-        "JBMCP_CACHE",
-        str(Path.home() / ".jetbrains-mcp-router" / "cache.json"),
-    )
-)
+
+
+def _configured_cache_path() -> Path:
+    default = Path.home() / ".jetbrains-mcp-servers-router" / "cache.json"
+    return Path(os.environ.get("JBMCP_CACHE", str(default)))
+
+
+_CACHE_PATH = _configured_cache_path()
 _TIMEOUT_UNSET = object()
 
 
@@ -554,7 +557,13 @@ async def _route(project_path: str) -> str:
 
 # ── MCP server ────────────────────────────────────────────────────────────────
 
-server = Server("jetbrains-mcp-router")
+_PACKAGE = "jetbrains-mcp-servers-router"
+try:
+    _VERSION = version(_PACKAGE)
+except PackageNotFoundError:  # Standalone execution via uv run router.py
+    _VERSION = "dev"
+
+server = Server(_PACKAGE, version=_VERSION)
 
 
 @server.list_tools()

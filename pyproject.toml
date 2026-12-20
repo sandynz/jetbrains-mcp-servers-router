@@ -1,10 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
 [project]
-name = "jetbrains-mcp-router"
+name = "jetbrains-mcp-servers-router"
 version = "0.1.0"
 description = "Route MCP tool calls to the correct JetBrains IDE based on project path"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["mcp", "jetbrains", "ide", "router"]
 dependencies = [
     "mcp>=1.0,<2",
     "httpx>=0.27",
 ]
+
+[project.scripts]
+jetbrains-mcp-servers-router = "jetbrains_mcp_servers_router:main"
+
+[project.urls]
+Repository = "https://github.com/sandynz/jetbrains-mcp-servers-router"
+Issues = "https://github.com/sandynz/jetbrains-mcp-servers-router/issues"
+
+[tool.hatch.build.targets.sdist]
+include = ["/router.py", "/test_router.py", "/README_zh.md", "/server.json"]
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+force-include = { "router.py" = "jetbrains_mcp_servers_router.py" }
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "router.py" }, { file = "README.md" }]

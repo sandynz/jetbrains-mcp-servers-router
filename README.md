@@ -1,8 +1,10 @@
 # JetBrains MCP Servers Router
 
-A single-file Python MCP server that routes tool calls to the correct JetBrains IDE based on the active project path.
+A lightweight, single-file MCP router for JetBrains IDEs. Configure one stdio entry in your coding agent to route tool calls by project path.
 
-> **简体中文**: [README_zh.md](README_zh.md)
+The router discovers running IDEs by probing local ports without reading or changing IDE configuration files. You choose which IDEs to start and which projects to open. Once the built-in MCP servers are enabled, the router normally needs no additional settings.
+
+> **简体中文**: [README_zh.md](https://github.com/sandynz/jetbrains-mcp-servers-router/blob/main/README_zh.md)
 
 ---
 
@@ -17,7 +19,7 @@ Most MCP tools exposed by JetBrains IDEs are shared, but individual IDEs may add
 The router exposes a **single stdio MCP endpoint**. On every tool call it:
 
 1. Resolves the target project path (`projectPath` argument → `JBMCP_DEFAULT_PROJECT` env var → current working directory)
-2. Looks up a file-based cache (`~/.jetbrains-mcp-router/cache.json`) for the IDE URL that owns that project
+2. Looks up a file-based cache (`~/.jetbrains-mcp-servers-router/cache.json`) for the IDE URL that owns that project
 3. On a cache miss, **concurrently probes** candidate ports (default: 64342–64561), calls `get_repositories` on each responding IDE, and matches the project path
 4. Forwards the call to the correct IDE's `/stream` endpoint, injecting the resolved `projectPath`
 
@@ -39,23 +41,37 @@ The router covers both the original starting port and the newer product-specific
 
 ## Quick Start
 
-No installation needed. Run the router directly with `uv`:
+Run the local checkout from the repository root, even before the first release:
 
 ```sh
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+uvx --from . jetbrains-mcp-servers-router
 ```
 
-`uv` installs the required dependencies automatically on first run.
+Once published on PyPI, run from any project directory:
+
+```sh
+uvx jetbrains-mcp-servers-router
+```
+
+Single-file execution with `uv run /path/to/jetbrains-mcp-servers-router/router.py` also works.
+The server waits for MCP messages on stdio, so an idle terminal is expected.
 
 ## Registering with Your Coding Agent
 
-Use your coding agent's built-in `/mcp add` command (or equivalent) to register the router as a **stdio** MCP server. The command to provide is:
+The examples use the PyPI release. For a local checkout, replace the argument list with
+`["--from", "/absolute/path/to/jetbrains-mcp-servers-router", "jetbrains-mcp-servers-router"]`.
+Use an absolute checkout path so the client can start the router from any project directory.
 
+```json
+{
+  "mcpServers": {
+    "jetbrains-mcp": {
+      "command": "uvx",
+      "args": ["jetbrains-mcp-servers-router"]
+    }
+  }
+}
 ```
-uv run /path/to/jetbrains-mcp-servers-router/router.py
-```
-
-Refer to your coding agent's documentation for the exact `/mcp add` syntax.
 
 If you start another JetBrains IDE during development, or an IDE restart changes its MCP port, run `/mcp reload` (or the equivalent operation in your coding agent) to refresh the MCP tool list.
 
@@ -65,8 +81,8 @@ Add the router to `~/.codex/config.toml` as a stdio MCP server:
 
 ```toml
 [mcp_servers.jetbrains-mcp]
-command = "uv"
-args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+command = "uvx"
+args = ["jetbrains-mcp-servers-router"]
 startup_timeout_sec = 600
 tool_timeout_sec = 600
 ```
@@ -80,7 +96,7 @@ tool_timeout_sec = 600
 | `JBMCP_PORT_START` | `64342` | First port to probe |
 | `JBMCP_PORT_COUNT` | `220` | Number of consecutive ports to scan |
 | `JBMCP_HOST` | `127.0.0.1` | IDE host |
-| `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | Route cache file path |
+| `JBMCP_CACHE` | `~/.jetbrains-mcp-servers-router/cache.json` | Route cache file path |
 | `JBMCP_DEFAULT_PROJECT` | — | Fallback project path when CWD is unknown |
 | `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP connect timeout in seconds |
 | `JBMCP_READ_TIMEOUT` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `off`, or `disabled` to disable |
@@ -88,7 +104,7 @@ tool_timeout_sec = 600
 | `JBMCP_POOL_TIMEOUT` | `5` | HTTP connection-pool timeout in seconds |
 | `JBMCP_TIMEOUT_GRACE` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |
 | `JBMCP_DEBUG` | — | Set to `1` to enable debug logging |
-| `JBMCP_LOG_FILE` | — | Optional log file path (logs go to stderr **and** the file) |
+| `JBMCP_LOG_FILE` | `~/.jetbrains-mcp-servers-router/router.log` | Defaults to the cache directory. Set to an empty string to disable file logging and keep stderr output. |
 
 ## Router Timeout
 
@@ -110,10 +126,14 @@ If a future JetBrains tool adds a `timeout` argument with unclear units or seman
 2. **Subsequent calls** — the cache is checked first. If the cached IDE no longer has the project open (e.g. after a restart that changed the port), the entry is invalidated and rediscovery runs automatically.
 3. **Tool list** — the union of all responding IDEs' tool lists is returned, making every IDE-specific tool available regardless of which IDE owns the current project.
 
-## Cache
+## Cache and logs
 
-The route cache lives at `~/.jetbrains-mcp-router/cache.json` (override with `JBMCP_CACHE`). It maps normalized project paths to IDE URLs. Each cached entry is validated on use — stale entries are replaced automatically.
+The route cache lives at `~/.jetbrains-mcp-servers-router/cache.json` (override with `JBMCP_CACHE`). It maps normalized project paths to IDE URLs. Each cached entry is validated on use — stale entries are replaced automatically.
+
+When you set `JBMCP_CACHE`, `router.log` follows the cache file into its directory unless you set `JBMCP_LOG_FILE` separately. On upgrade, the router rebuilds the cache as needed. It leaves files in the previous default directory (`~/.jetbrains-mcp-router/`) in place.
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](https://github.com/sandynz/jetbrains-mcp-servers-router/blob/main/LICENSE)
+
+<!-- mcp-name: io.github.sandynz/jetbrains-mcp-servers-router -->

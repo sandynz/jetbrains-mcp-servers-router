@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.sandynz/jetbrains-mcp-servers-router",
+  "title": "JetBrains MCP Servers Router",
+  "description": "Route MCP tool calls to the right JetBrains IDE by project path through one local stdio server.",
+  "repository": {
+    "url": "https://github.com/sandynz/jetbrains-mcp-servers-router",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "jetbrains-mcp-servers-router",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}

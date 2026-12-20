@@ -669,12 +669,46 @@ async def t22_multi_ide():
     reset()
 
 
+def t23_storage_paths():
+    print("T23: default storage directory, cache override and disabled logging")
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+        home = Path(tmp)
+        os.environ.pop("JBMCP_CACHE", None)
+        os.environ.pop("JBMCP_LOG_FILE", None)
+        with patch.object(Path, "home", return_value=home):
+            default = home / ".jetbrains-mcp-servers-router" / "cache.json"
+            assert router._configured_cache_path() == default
+            for cache in (default, home / "custom" / "routes.json"):
+                if cache != default:
+                    os.environ["JBMCP_CACHE"] = str(cache)
+                assert router._configured_cache_path() == cache
+                with patch.object(router, "_CACHE_PATH", cache):
+                    router._save_cache()
+                    assert cache.is_file()
+                    handlers = router._make_log_handlers()
+                    try:
+                        assert (cache.parent / "router.log").is_file()
+                    finally:
+                        for handler in handlers:
+                            handler.close()
+        assert not (home / ".jetbrains-mcp-router").exists()
+
+        os.environ["JBMCP_LOG_FILE"] = ""
+        handlers = router._make_log_handlers()
+        try:
+            assert len(handlers) == 1 and handlers[0].stream is sys.stderr
+        finally:
+            for handler in handlers:
+                handler.close()
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 async def run():
     t1_extract_sse()
     t2_norm()
     t3_cache()
     t13_log_file_parent_created()
+    t23_storage_paths()
     await t4_stale_retry()
     await t5_404_retry()
     await t6_no_infinite_retry()
@@ -694,7 +728,7 @@ async def run():
     await t21_failed_handshake()
     await t22_multi_ide()
     print("=" * 55)
-    print("All 22 tests PASSED \u2705")
+    print("All 23 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

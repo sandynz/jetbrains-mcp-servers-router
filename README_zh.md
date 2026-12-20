@@ -1,6 +1,8 @@
 # JetBrains MCP Servers Router
 
-根据当前项目路径，自动将 MCP 工具调用路由到正确的 JetBrains IDE。
+轻量级单文件 MCP 路由器。只需在编程助手中配置一个 stdio 入口，就能按项目路径将工具调用转发给对应的 JetBrains IDE。
+
+路由器只连接已运行的 IDE，通过探测本地端口发现服务，无需读取或修改 IDE 配置文件。你决定何时启动 IDE、打开哪些项目。启用 IDE 内置的 MCP Server 后，通常无需额外配置路由器。
 
 > **English README**: [README.md](README.md)
 
@@ -17,7 +19,7 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 路由器提供**单一 stdio MCP 入口**。每次工具调用时：
 
 1. 解析目标项目路径：`projectPath` 参数 → `JBMCP_DEFAULT_PROJECT` 环境变量 → 当前工作目录（CWD）
-2. 查找文件缓存（`~/.jetbrains-mcp-router/cache.json`），找出该项目对应的 IDE URL
+2. 查找文件缓存（`~/.jetbrains-mcp-servers-router/cache.json`），找出该项目对应的 IDE URL
 3. 缓存未命中时，**并发探测**候选端口（默认 64342–64561），对每个响应的 IDE 调用 `get_repositories` 并匹配项目路径
 4. 将工具调用转发到正确 IDE 的 `/stream` 端点，同时注入解析后的 `projectPath`
 
@@ -39,23 +41,37 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 ## 快速开始
 
-无需安装，直接用 `uv` 运行路由器：
+在仓库根目录运行本地版本（发布前也可用）：
 
 ```sh
-uv run /path/to/jetbrains-mcp-servers-router/router.py
+uvx --from . jetbrains-mcp-servers-router
 ```
 
-首次运行时 `uv` 会自动安装依赖。
+发布到 PyPI 后，可在任意项目目录直接运行：
+
+```sh
+uvx jetbrains-mcp-servers-router
+```
+
+也可以继续用 `uv run /path/to/jetbrains-mcp-servers-router/router.py` 运行单文件版本。
+路由器启动后会等待客户端通过 stdio 发送 MCP 消息，终端没有提示符是正常的。
 
 ## 在 Coding Agent 中注册
 
-使用 coding agent 内置的 `/mcp add` 命令（或等效操作），以 **stdio** 方式添加路由器。命令填写：
+以下示例使用 PyPI 版本。使用本地仓库时，将参数列表替换为
+`["--from", "/absolute/path/to/jetbrains-mcp-servers-router", "jetbrains-mcp-servers-router"]`。
+请使用仓库的绝对路径，以便客户端在不同项目目录中启动路由器。
 
+```json
+{
+  "mcpServers": {
+    "jetbrains-mcp": {
+      "command": "uvx",
+      "args": ["jetbrains-mcp-servers-router"]
+    }
+  }
+}
 ```
-uv run /path/to/jetbrains-mcp-servers-router/router.py
-```
-
-具体的 `/mcp add` 语法请参考你所使用的 coding agent 文档。
 
 如果开发过程中额外启动了新的 JetBrains IDE，或者某个 IDE 重启后 MCP 端口发生变化，可以在 coding agent 中执行 `/mcp reload`（或等效操作）刷新 MCP tool 列表。
 
@@ -65,8 +81,8 @@ uv run /path/to/jetbrains-mcp-servers-router/router.py
 
 ```toml
 [mcp_servers.jetbrains-mcp]
-command = "uv"
-args = ["run", "/path/to/jetbrains-mcp-servers-router/router.py"]
+command = "uvx"
+args = ["jetbrains-mcp-servers-router"]
 startup_timeout_sec = 600
 tool_timeout_sec = 600
 ```
@@ -80,7 +96,7 @@ tool_timeout_sec = 600
 | `JBMCP_PORT_START` | `64342` | 探测起始端口 |
 | `JBMCP_PORT_COUNT` | `220` | 连续探测的端口数量 |
 | `JBMCP_HOST` | `127.0.0.1` | IDE 主机地址 |
-| `JBMCP_CACHE` | `~/.jetbrains-mcp-router/cache.json` | 路由缓存文件路径 |
+| `JBMCP_CACHE` | `~/.jetbrains-mcp-servers-router/cache.json` | 路由缓存文件路径 |
 | `JBMCP_DEFAULT_PROJECT` | — | CWD 未知时的兜底项目路径 |
 | `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP 连接超时时间，单位秒 |
 | `JBMCP_READ_TIMEOUT` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
@@ -88,7 +104,7 @@ tool_timeout_sec = 600
 | `JBMCP_POOL_TIMEOUT` | `5` | HTTP 连接池超时时间，单位秒 |
 | `JBMCP_TIMEOUT_GRACE` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
 | `JBMCP_DEBUG` | — | 设为 `1` 开启 debug 日志 |
-| `JBMCP_LOG_FILE` | — | 可选日志文件路径（同时写入 stderr 和文件） |
+| `JBMCP_LOG_FILE` | `~/.jetbrains-mcp-servers-router/router.log` | 默认与缓存文件同目录。设为空字符串可关闭文件日志，保留 stderr 输出。 |
 
 ## Router Timeout
 
@@ -110,9 +126,11 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 2. **后续调用** — 优先查缓存。若缓存中的 IDE 已不再包含该项目（如 IDE 重启后端口发生变化），则自动失效并重新发现。
 3. **工具列表** — 返回所有响应 IDE 的工具并集，IDE 专属工具全部可用。
 
-## 缓存说明
+## 缓存与日志
 
-路由缓存默认存储在 `~/.jetbrains-mcp-router/cache.json`（可用 `JBMCP_CACHE` 覆盖）。格式为归一化项目路径 → IDE URL 的映射。每次使用时会校验缓存有效性，过期条目自动替换。
+路由缓存默认存储在 `~/.jetbrains-mcp-servers-router/cache.json`（可用 `JBMCP_CACHE` 覆盖）。格式为归一化项目路径 → IDE URL 的映射。每次使用时会校验缓存有效性，过期条目自动替换。
+
+自定义 `JBMCP_CACHE` 后，`router.log` 默认跟随缓存文件所在目录。可通过 `JBMCP_LOG_FILE` 单独指定日志路径。升级后，路由器会按需重建缓存，旧目录 `~/.jetbrains-mcp-router/` 中的文件不会自动迁移或删除。
 
 ## 许可证
 
