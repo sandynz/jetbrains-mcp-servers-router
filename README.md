@@ -1,5 +1,9 @@
 # JetBrains MCP Servers Router
 
+[![PyPI version](https://img.shields.io/pypi/v/jetbrains-mcp-servers-router)](https://pypi.org/project/jetbrains-mcp-servers-router/)
+[![PyPI download statistics](https://img.shields.io/badge/downloads-PyPI%20Stats-blue)](https://pypistats.org/packages/jetbrains-mcp-servers-router)
+[![Official MCP Registry version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0.1%2Fservers%2Fio.github.sandynz%252Fjetbrains-mcp-servers-router%2Fversions%2Flatest&query=%24.server.version&label=MCP%20Registry&color=blue&prefix=v)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.sandynz%2Fjetbrains-mcp-servers-router/versions/latest)
+
 A lightweight, single-file MCP router for JetBrains IDEs. Configure one stdio entry in your coding agent to route tool calls by project path.
 
 The router discovers running IDEs by probing local ports without reading or changing IDE configuration files. You choose which IDEs to start and which projects to open. Once the built-in MCP servers are enabled, the router normally needs no additional settings.
@@ -41,16 +45,16 @@ The router covers both the original starting port and the newer product-specific
 
 ## Quick Start
 
-Run the local checkout from the repository root, even before the first release:
-
-```sh
-uvx --from . jetbrains-mcp-servers-router
-```
-
-Once published on PyPI, run from any project directory:
+Run the latest PyPI release from any project directory:
 
 ```sh
 uvx jetbrains-mcp-servers-router
+```
+
+To run a local checkout, use the repository root:
+
+```sh
+uvx --from . jetbrains-mcp-servers-router
 ```
 
 Single-file execution with `uv run /path/to/jetbrains-mcp-servers-router/router.py` also works.

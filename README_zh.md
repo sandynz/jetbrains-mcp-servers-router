@@ -1,5 +1,9 @@
 # JetBrains MCP Servers Router
 
+[![PyPI 版本](https://img.shields.io/pypi/v/jetbrains-mcp-servers-router)](https://pypi.org/project/jetbrains-mcp-servers-router/)
+[![PyPI 下载统计](https://img.shields.io/badge/downloads-PyPI%20Stats-blue)](https://pypistats.org/packages/jetbrains-mcp-servers-router)
+[![MCP 官方注册中心版本](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fregistry.modelcontextprotocol.io%2Fv0.1%2Fservers%2Fio.github.sandynz%252Fjetbrains-mcp-servers-router%2Fversions%2Flatest&query=%24.server.version&label=MCP%20Registry&color=blue&prefix=v)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.sandynz%2Fjetbrains-mcp-servers-router/versions/latest)
+
 轻量级单文件 MCP 路由器。只需在编程助手中配置一个 stdio 入口，就能按项目路径将工具调用转发给对应的 JetBrains IDE。
 
 路由器只连接已运行的 IDE，通过探测本地端口发现服务，无需读取或修改 IDE 配置文件。你决定何时启动 IDE、打开哪些项目。启用 IDE 内置的 MCP Server 后，通常无需额外配置路由器。
@@ -41,16 +45,16 @@ JetBrains IDE（IntelliJ IDEA、PyCharm、RustRover 等）各自运行内置 MCP
 
 ## 快速开始
 
-在仓库根目录运行本地版本（发布前也可用）：
-
-```sh
-uvx --from . jetbrains-mcp-servers-router
-```
-
-发布到 PyPI 后，可在任意项目目录直接运行：
+在任意项目目录通过 PyPI 运行最新版：
 
 ```sh
 uvx jetbrains-mcp-servers-router
+```
+
+如需运行本地源码，在仓库根目录执行：
+
+```sh
+uvx --from . jetbrains-mcp-servers-router
 ```
 
 也可以继续用 `uv run /path/to/jetbrains-mcp-servers-router/router.py` 运行单文件版本。
