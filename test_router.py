@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import httpx
+from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).parent))
 import router
@@ -1297,6 +1298,181 @@ def t53_conditional_eviction():
             assert json.loads(cache.read_text()) == {"project": new}
 
 
+async def t54_tool_metadata():
+    print("T54: tool metadata comes from the first IDE while outputSchema requires agreement")
+    reset()
+    first = {
+        **timeout_tool(),
+        "description": "Build the project",
+        "title": "Build",
+        "annotations": {"readOnlyHint": False, "title": "Run build"},
+        "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+        "_meta": {"origin": "first"},
+    }
+    second = {**timeout_tool("seconds"), "title": "Other build", "_meta": {"origin": "second"}}
+    tool, = await refresh([first], [second])
+    assert tool.outputSchema is None
+    assert tool.model_dump(mode="json", by_alias=True, exclude_none=True) == {
+        k: v for k, v in first.items() if k != "outputSchema"
+    }
+    assert tool.meta == first["_meta"]
+    assert router._timeout_is_ms == {"build": False}
+
+
+async def t55_optional_tool_metadata():
+    print("T55: absent and null metadata are omitted and missing input schemas are normalized")
+    reset()
+    empty = {"annotations": None, "outputSchema": None, "title": None, "_meta": None}
+    tools = await refresh([{"name": "bare"}, {"name": "nullable", **empty}])
+    assert [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in tools] == [
+        {"name": name, "description": "", "inputSchema": {"type": "object", "properties": {}}}
+        for name in ("bare", "nullable")
+    ]
+
+
+async def t56_invalid_tool_metadata():
+    print("T56: invalid metadata is isolated to the offending fields and tool")
+    reset()
+    invalid = {"name": "broken", "annotations": {"readOnlyHint": "bad"},
+               "title": 42, "_meta": [], "outputSchema": []}
+    partial = {"name": "partial", "title": "Keep", "_meta": {"origin": "second"}, "annotations": []}
+    with patch.object(router.log, "warning") as warning:
+        sibling, broken, kept = await refresh([{"name": "build", "title": "Build"}], [invalid, partial])
+    assert (sibling.name, sibling.title) == ("build", "Build")
+    assert broken.name == "broken"
+    assert broken.annotations is broken.title is broken.meta is broken.outputSchema is None
+    assert kept.annotations is None and kept.title == "Keep" and kept.meta == partial["_meta"]
+    assert [call.args[0] % call.args[1:] for call in warning.call_args_list] == [
+        "Tool broken on port 9902: dropping invalid metadata fields: _meta, annotations, outputSchema, title",
+        "Tool partial on port 9902: dropping invalid metadata fields: annotations",
+    ]
+
+
+async def t57_invalid_tool_description():
+    print("T57: invalid core fields fail refresh even alongside invalid metadata")
+    reset()
+    await refresh([timeout_tool()])
+    with patch.object(router.log, "warning") as warning:
+        try:
+            await refresh([{"name": "broken", "description": [], "title": 42}])
+        except ValidationError as exc:
+            assert any(error["loc"] == ("description",) for error in exc.errors())
+        else:
+            raise AssertionError("Expected a failed refresh")
+        warning.assert_not_called()
+    assert router._timeout_is_ms == {"build": True}
+
+
+async def t58_no_metadata_backfill():
+    print("T58: later IDEs cannot fill in missing metadata on the first definition")
+    reset()
+    second = {
+        "name": "build",
+        "title": "Build",
+        "_meta": {"origin": "second"},
+        "outputSchema": {"type": "object"},
+    }
+    tool, = await refresh([{"name": "build"}], [second])
+    assert tool.title is None and tool.meta is None and tool.outputSchema is None
+
+
+async def t59_output_schema_agreement():
+    print("T59: outputSchema is kept only when every definition of the tool agrees")
+    reset()
+    schema_a = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+    }
+    schema_a_reordered = {
+        "required": ["ok"],
+        "properties": {"ok": {"type": "boolean"}},
+        "type": "object",
+    }
+    schema_b = {
+        "type": "object",
+        "properties": {"result": {"type": "string"}},
+    }
+    schema_bool = {"type": "object", "properties": {"v": {"const": True}}}
+    schema_int = {"type": "object", "properties": {"v": {"const": 1}}}
+
+    # Matching schemas in both port orders keep outputSchema; other metadata keeps first-definition behavior.
+    for first_schema, second_schema in [(schema_a, schema_a_reordered), (schema_a_reordered, schema_a)]:
+        first = {"name": "build", "title": "First", "_meta": {"origin": "first"}, "outputSchema": first_schema}
+        second = {"name": "build", "title": "Second", "_meta": {"origin": "second"}, "outputSchema": second_schema}
+        tool, = await refresh([first], [second])
+        assert tool.outputSchema == schema_a
+        assert tool.title == "First" and tool.meta == {"origin": "first"}
+
+    # Missing or explicit null outputSchema in either port order omits it without affecting single-IDE tools.
+    for with_first in (True, False):
+        for absent in ({}, {"outputSchema": None}):
+            with_schema = {"name": "build", "outputSchema": schema_a}
+            without_schema = {"name": "build", **absent}
+            solo = {"name": "solo", "outputSchema": schema_a}
+            if with_first:
+                tools = {t.name: t for t in await refresh([with_schema, solo], [without_schema])}
+            else:
+                tools = {t.name: t for t in await refresh([without_schema], [with_schema, solo])}
+            assert tools["build"].outputSchema is None
+            assert "outputSchema" not in tools["build"].model_dump(mode="json", by_alias=True, exclude_none=True)
+            assert tools["solo"].outputSchema == schema_a
+
+    # Conflicting schemas (including bool vs int and non-dict values) in both port orders omit outputSchema
+    # while keeping all other fields from the first definition intact.
+    for left, right in [(schema_a, schema_b), (schema_b, schema_a),
+                        (schema_bool, schema_int), (schema_int, schema_bool),
+                        (schema_a, []), ([], schema_a)]:
+        first = {
+            "name": "build",
+            "title": "First title",
+            "description": "First desc",
+            "inputSchema": {"type": "object", "properties": {"a": {"type": "string"}}},
+            "annotations": {"title": "First ann", "readOnlyHint": True},
+            "_meta": {"origin": "first"},
+            "outputSchema": left,
+        }
+        second = {
+            "name": "build",
+            "title": "Second title",
+            "description": "Second desc",
+            "inputSchema": {"type": "object", "properties": {"b": {"type": "integer"}}},
+            "annotations": {"title": "Second ann", "readOnlyHint": False},
+            "_meta": {"origin": "second"},
+            "outputSchema": right,
+        }
+        with patch.object(router.log, "warning") as warning:
+            tool, = await refresh([first], [second])
+        if left == []:
+            warning.assert_called_once()
+        else:
+            warning.assert_not_called()
+        assert tool.outputSchema is None
+        assert "outputSchema" not in tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+        assert tool.title == "First title"
+        assert tool.description == "First desc"
+        assert tool.inputSchema == first["inputSchema"]
+        assert tool.annotations.title == "First ann" and tool.annotations.readOnlyHint is True
+        assert tool.meta == {"origin": "first"}
+        assert first["outputSchema"] == left and second["outputSchema"] == right
+
+    # Three IDEs: once omitted, a third matching IDE does not restore outputSchema (X -> Y -> X, X -> None -> X).
+    for middle in ({"outputSchema": schema_b}, {}, {"outputSchema": None}):
+        tool, = await refresh(
+            [{"name": "build", "outputSchema": schema_a}],
+            [{"name": "build", **middle}],
+            [{"name": "build", "outputSchema": schema_a}],
+        )
+        assert tool.outputSchema is None
+
+    # A fresh refresh where all IDEs agree restores outputSchema.
+    tool, = await refresh(
+        [{"name": "build", "outputSchema": schema_a}],
+        [{"name": "build", "outputSchema": schema_a}],
+    )
+    assert tool.outputSchema == schema_a
+
+
 async def run():
     t1_extract_sse()
     t2_norm()
@@ -1351,8 +1527,14 @@ async def run():
     t51_windows_lock()
     await t52_cache_failures()
     t53_conditional_eviction()
+    await t54_tool_metadata()
+    await t55_optional_tool_metadata()
+    await t56_invalid_tool_metadata()
+    await t57_invalid_tool_description()
+    await t58_no_metadata_backfill()
+    await t59_output_schema_agreement()
     print("=" * 55)
-    print("All 53 tests PASSED \u2705")
+    print("All 59 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

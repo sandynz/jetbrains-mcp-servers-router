@@ -59,6 +59,7 @@ import httpx
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from pydantic import ValidationError
 
 _PACKAGE = "jetbrains-mcp-servers-router"
 try:
@@ -674,6 +675,47 @@ async def _resolve_route(path: str) -> str:
 server = Server(_PACKAGE, version=_VERSION)
 
 
+_OPTIONAL_METADATA_FIELDS = {"annotations", "outputSchema", "title", "_meta"}
+
+
+def _output_schema_key(schema: Any) -> str | None:
+    """Return canonical JSON for a dict outputSchema, or None when absent/invalid.
+
+    Python's dict ``==`` treats ``True == 1`` and ``False == 0``, which JSON Schema
+    does not. Comparing sorted JSON strings is a conservative approximation of JSON equality.
+    """
+    if not isinstance(schema, dict):
+        return None
+    try:
+        return json.dumps(schema, sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_tool(name: str, raw: dict[str, Any], schema: dict[str, Any], port: int) -> types.Tool:
+    metadata = {field: raw.get(field) for field in _OPTIONAL_METADATA_FIELDS}
+    description = raw.get("description", "")
+    try:
+        return types.Tool(name=name, description=description, inputSchema=schema, **metadata)
+    except ValidationError as exc:
+        dropped = set()
+        for error in exc.errors():
+            loc = error["loc"]
+            if not loc:
+                raise
+            field = "_meta" if loc[0] == "meta" else loc[0]
+            if field not in _OPTIONAL_METADATA_FIELDS:
+                raise
+            dropped.add(field)
+        if not dropped:
+            raise
+        for field in dropped:
+            del metadata[field]
+        log.warning("Tool %s on port %d: dropping invalid metadata fields: %s",
+                    name, port, ", ".join(sorted(dropped)))
+        return types.Tool(name=name, description=description, inputSchema=schema, **metadata)
+
+
 @server.list_tools()
 async def handle_list_tools() -> list[types.Tool]:
     """Return the union of tool lists from all responding IDEs.
@@ -718,8 +760,13 @@ async def handle_list_tools() -> list[types.Tool]:
                     if first.inputSchema != schema:
                         log.debug("Different inputSchema for %s: keeping port %d over %d",
                                   name, first_port, port)
+                    if first.outputSchema is not None:
+                        if _output_schema_key(t.get("outputSchema")) != _output_schema_key(first.outputSchema):
+                            seen[name] = (first_port, first.model_copy(update={"outputSchema": None}))
+                            log.info("Different outputSchema for %s: omitting (port %d vs %d)",
+                                     name, first_port, port)
                     continue
-                tool = types.Tool(name=name, description=t.get("description", ""), inputSchema=schema)
+                tool = _build_tool(name, t, schema, port)
                 seen[name] = (port, tool)
 
     if not seen:
