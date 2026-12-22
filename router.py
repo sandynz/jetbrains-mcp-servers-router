@@ -26,6 +26,8 @@ JBMCP_CACHE            Cache file path      (default: ~/.jetbrains-mcp-servers-r
 JBMCP_DEFAULT_PROJECT  Fallback project when no projectPath in args and CWD unknown
 JBMCP_CONNECT_TIMEOUT  HTTP connect timeout in seconds (default: 1.5)
 JBMCP_READ_TIMEOUT     HTTP read timeout in seconds; 0/none disables it (default: 60)
+JBMCP_PROBE_TIMEOUT    Read timeout in seconds for routing probes and their handshake;
+                         0/none disables it (default: 10)
 JBMCP_WRITE_TIMEOUT    HTTP write timeout in seconds (default: 10)
 JBMCP_POOL_TIMEOUT     HTTP pool timeout in seconds (default: 5)
 JBMCP_TIMEOUT_GRACE    Extra seconds added when deriving router timeout from tool timeout
@@ -40,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -126,8 +129,24 @@ def _optional_float_env(name: str, default: float | None) -> float | None:
     return value
 
 
+def _probe_timeout_env() -> float | None:
+    raw = os.environ.get("JBMCP_PROBE_TIMEOUT")
+    if not raw:
+        return 10.0
+    if raw.lower() in {"none", "null", "off", "disabled"}:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"JBMCP_PROBE_TIMEOUT must be a number or 'none', got {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"JBMCP_PROBE_TIMEOUT must be finite, got {raw!r}")
+    return value if value > 0 else None
+
+
 _CONNECT_TIMEOUT_SECONDS = _float_env("JBMCP_CONNECT_TIMEOUT", 1.5)
 _READ_TIMEOUT_SECONDS = _optional_float_env("JBMCP_READ_TIMEOUT", 60.0)
+_PROBE_TIMEOUT_SECONDS = _probe_timeout_env()
 _WRITE_TIMEOUT_SECONDS = _float_env("JBMCP_WRITE_TIMEOUT", 10.0)
 _POOL_TIMEOUT_SECONDS = _float_env("JBMCP_POOL_TIMEOUT", 5.0)
 _TIMEOUT_GRACE_SECONDS = _optional_float_env("JBMCP_TIMEOUT_GRACE", 5.0) or 0.0
@@ -317,7 +336,9 @@ def _rpc_result(resp: httpx.Response) -> dict:
     raise RuntimeError(f"No JSON-RPC result from {resp.url}")
 
 
-async def _initialize(url: str) -> None:
+async def _initialize(
+    url: str, *, read_timeout: float | None | object = _TIMEOUT_UNSET
+) -> None:
     """Run MCP initialize + initialized handshake; cache session ID if provided."""
     payload = {
         "jsonrpc": "2.0",
@@ -329,8 +350,9 @@ async def _initialize(url: str) -> None:
             "clientInfo": {"name": _PACKAGE, "version": _VERSION},
         },
     }
+    timeout = _timeout(read_timeout)
     resp = await _http.post(
-        url, json=payload, headers={"Accept": "application/json, text/event-stream"}
+        url, json=payload, headers={"Accept": "application/json, text/event-stream"}, timeout=timeout
     )
     resp.raise_for_status()
     result = _rpc_result(resp)
@@ -351,6 +373,7 @@ async def _initialize(url: str) -> None:
             url,
             json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
             headers=_build_headers(url),
+            timeout=timeout,
         )
     except Exception:
         pass
@@ -362,15 +385,18 @@ async def _post(
     params: dict,
     *,
     read_timeout: float | None | object = _TIMEOUT_UNSET,
+    probe: bool = False,
     _retry: bool = True,
 ) -> dict:
     """Only replay discovery requests. Other tools may already have run."""
     can_retry = _retry and (
         method == "tools/list" or (method == "tools/call" and params.get("name") == "get_repositories")
     )
+    if probe:
+        read_timeout = _PROBE_TIMEOUT_SECONDS
     if url not in _session_ids:
         try:
-            await _initialize(url)
+            await _initialize(url, read_timeout=read_timeout if probe else _TIMEOUT_UNSET)
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"IDE at {url} timed out during initialization") from exc
         except (httpx.HTTPError, ValueError, RuntimeError) as exc:
@@ -387,7 +413,7 @@ async def _post(
         if can_retry:
             log.warning("Stale connection to %s (%s); reinitialising and retrying", url, exc)
             return await _post(
-                url, method, params, read_timeout=read_timeout, _retry=False
+                url, method, params, read_timeout=read_timeout, probe=probe, _retry=False
             )
         raise ConnectionError(
             f"IDE at {url} protocol error: {exc}. Outcome unknown; check before retrying."
@@ -402,7 +428,9 @@ async def _post(
         _session_ids.pop(url, None)
         if can_retry:
             log.warning("Session at %s expired (404); reinitialising", url)
-            return await _post(url, method, params, read_timeout=read_timeout, _retry=False)
+            return await _post(
+                url, method, params, read_timeout=read_timeout, probe=probe, _retry=False
+            )
         raise ConnectionError(f"IDE at {url} returned 404. Check the project and session before retrying.")
 
     resp.raise_for_status()
@@ -482,6 +510,7 @@ async def _project_matches_at(url: str, project_path: str) -> _Match:
             url,
             "tools/call",
             {"name": "get_repositories", "arguments": {"projectPath": project_path}},
+            probe=True,
         )
         if result.get("isError") is True:
             if any(
