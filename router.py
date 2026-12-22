@@ -38,16 +38,18 @@ JBMCP_LOG_FILE         Log file path (default: ~/.jetbrains-mcp-servers-router/r
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import sys
 import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import Enum, auto
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 from typing import Any
 
 import httpx
@@ -160,33 +162,93 @@ def _norm(p: str) -> str:
 # ── Persistent route cache ────────────────────────────────────────────────────
 
 _route_cache: dict[str, str] = {}  # normalised project path → IDE stream URL
+_LOCK_TIMEOUT = 0.5
+
+
+@contextmanager
+def _cache_lock() -> Iterator[None]:
+    # The cache itself is replaced on each write, so lock a stable sibling file.
+    with _CACHE_PATH.with_name(_CACHE_PATH.name + ".lock").open("a+b") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)  # locking starts at the current position
+        else:
+            import fcntl
+
+        deadline = monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                if sys.platform == "win32":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for cache lock") from exc
+                sleep(min(0.01, remaining))
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _read_cache(allowed: set[str]) -> dict[str, str]:
+    try:
+        data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError) as exc:
+        log.warning("Ignoring corrupt cache %s: %s", _CACHE_PATH, exc)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: url for key, url in data.items() if isinstance(url, str) and url in allowed}
 
 
 def _load_cache() -> None:
     try:
-        if _CACHE_PATH.exists():
-            data = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                allowed = {_stream_url(port) for port in _PORTS}
-                _route_cache.update((key, url) for key, url in data.items() if url in allowed)
-                log.info("Loaded %d route(s) from %s", len(_route_cache), _CACHE_PATH)
+        routes = _read_cache({_stream_url(port) for port in _PORTS})
+        _route_cache.update(routes)
+        log.info("Loaded %d route(s) from %s", len(routes), _CACHE_PATH)
     except Exception as exc:
         log.error("Cache load failed: %s", exc)
 
 
-def _save_cache() -> None:
-    temp = None
+def _save_cache(path: str, url: str | None, *, expected_url: str | None = None) -> None:
     try:
         _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with _cache_lock():
+            allowed = {_stream_url(port) for port in _PORTS}
+            routes = _read_cache(allowed)
+            if url is None and expected_url is not None and routes.get(path) != expected_url:
+                return
+            if url is not None and url in allowed:
+                routes[path] = url
+            else:
+                routes.pop(path, None)
+            _replace_cache(routes)
+    except Exception as exc:
+        log.error("Cache save failed: %s", exc)
+
+
+def _replace_cache(routes: dict[str, str]) -> None:
+    temp = None
+    try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=_CACHE_PATH.parent, delete=False
         ) as stream:
             temp = Path(stream.name)
-            json.dump(_route_cache, stream, indent=2, ensure_ascii=False)
+            json.dump(routes, stream, indent=2, ensure_ascii=False)
         os.replace(temp, _CACHE_PATH)
         temp = None
-    except Exception as exc:
-        log.error("Cache save failed: %s", exc)
     finally:
         if temp is not None:
             try:
@@ -560,14 +622,14 @@ async def _resolve_route(path: str) -> str:
             if status is _Match.MATCH:
                 if cached != url:
                     _route_cache[path] = url
-                    _save_cache()
+                    await asyncio.to_thread(_save_cache, path, url)
                 log.debug("route source=%s url=%s checked=%d elapsed_ms=%.2f",
                           source, url, checked, (perf_counter() - started) * 1000)
                 return url
 
     if rejected:
         del _route_cache[path]
-        _save_cache()
+        await asyncio.to_thread(_save_cache, path, None, expected_url=cached)
     log.debug("route source=none checked=%d elapsed_ms=%.2f", checked, (perf_counter() - started) * 1000)
     if cached and not rejected:
         raise RuntimeError(f"Cannot verify cached IDE at {cached} for {path}. It may be busy or offline.")
