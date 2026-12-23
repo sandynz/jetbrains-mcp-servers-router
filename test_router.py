@@ -10,6 +10,7 @@ import errno
 import json
 import multiprocessing
 import os
+import runpy
 import sys
 import tempfile
 from contextlib import chdir
@@ -766,6 +767,12 @@ async def t28_discovery_retry():
         router._http, calls = make_mock([failure, *init_seq("new"), make_tool_resp()])
         assert await router._project_matches_at(url, _fake_path("project")) is router._Match.MATCH
         assert calls[0] == 4 and router._session_ids[url] == "new"
+        requests = router._http.post.await_args_list
+        assert [call.kwargs["json"]["method"] for call in requests] == [
+            "tools/call", "initialize", "notifications/initialized", "tools/call",
+        ]
+        for call in requests:
+            assert_read_timeout(call.kwargs["timeout"], router._PROBE_TIMEOUT_SECONDS)
     reset()
 
 
@@ -808,9 +815,11 @@ async def t31_busy_cache():
     router._session_ids[url] = "session"
     with (
         patch.object(router, "_PORTS", (9981,)),
-        patch.object(router, "_post", side_effect=TimeoutError) as post,
+        patch.object(router, "_http", AsyncMock(), create=True) as http,
         patch.object(router, "_save_cache") as save,
     ):
+        post = http.post
+        post.side_effect = httpx.ReadTimeout("busy")
         try:
             await router.handle_call_tool("example", {"projectPath": path})
         except RuntimeError as exc:
@@ -818,7 +827,9 @@ async def t31_busy_cache():
         else:
             raise AssertionError("Unverified route was used")
         assert router._route_cache[path] == url and router._session_ids[url] == "session"
-        assert post.await_count == 1 and post.await_args.args[2]["name"] == "get_repositories"
+        post.assert_awaited_once()
+        assert post.await_args.kwargs["json"]["params"]["name"] == "get_repositories"
+        assert_read_timeout(post.await_args.kwargs["timeout"], router._PROBE_TIMEOUT_SECONDS)
         save.assert_not_called()
 
 
@@ -1122,6 +1133,47 @@ async def t47_rejected_subdirectory():
         assert post.await_args.args[2]["arguments"]["projectPath"] == router._norm(child)
 
 
+def t48_probe_timeout_env():
+    print("T48: routing probe timeout follows read timeout conventions")
+    with patch.dict(os.environ, JBMCP_LOG_FILE=""):
+        os.environ.pop("JBMCP_PROBE_TIMEOUT", None)
+        for raw, expected in [(None, 10.0), ("", 10.0), ("2.5", 2.5), ("0", None),
+                              ("OFF", None), ("none", None), ("-1", None)]:
+            if raw is not None:
+                os.environ["JBMCP_PROBE_TIMEOUT"] = raw
+            assert runpy.run_path(router.__file__)["_PROBE_TIMEOUT_SECONDS"] == expected
+        for raw in ("invalid", "nan", "inf", "-inf", "NaN", "INF"):
+            os.environ["JBMCP_PROBE_TIMEOUT"] = raw
+            try:
+                runpy.run_path(router.__file__)
+            except ValueError as exc:
+                assert "JBMCP_PROBE_TIMEOUT" in str(exc)
+            else:
+                raise AssertionError(f"Invalid probe timeout accepted: {raw!r}")
+
+
+async def t49_probe_timeout_scope():
+    print("T49: only routing probes and their handshakes use the probe timeout")
+    reset()
+    mock, _ = make_mock([
+        *init_seq(), make_404(), *init_seq(), make_tool_resp(), make_tool_resp(),
+        *init_seq(), make_json_resp({"tools": [{"name": "example"}]}),
+    ])
+    with (
+        patch.object(router, "_http", mock, create=True),
+        patch.object(router, "_PORTS", (9981,)),
+        patch.object(router, "_save_cache"),
+        patch.object(router, "_PROBE_TIMEOUT_SECONDS", 2.5),
+        patch.object(router, "_READ_TIMEOUT_SECONDS", 45.0),
+    ):
+        await router.handle_call_tool("get_repositories", {"projectPath": "."})
+        router._session_ids.clear()
+        await router.handle_list_tools()
+        reads = [call.kwargs["timeout"].read for call in mock.post.await_args_list]
+        assert reads == [2.5] * 6 + [45.0] * 4, reads
+    reset()
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────
 def _cache_writer(cache, barrier, worker):
     router._CACHE_PATH = cache
@@ -1132,8 +1184,8 @@ def _cache_writer(cache, barrier, worker):
         router._save_cache(f"{worker}/{i}", url)
 
 
-def t48_concurrent_writers():
-    print("T48: concurrent processes merge independent routes")
+def t50_concurrent_writers():
+    print("T50: concurrent processes merge independent routes")
     ctx = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp) / "cache.json"
@@ -1154,8 +1206,8 @@ def t48_concurrent_writers():
         assert json.loads(cache.read_text()) == {f"{w}/{i}": url for w in range(4) for i in range(20)}
 
 
-def t49_windows_lock():
-    print("T49: Windows locking retries, times out and releases only acquired locks")
+def t51_windows_lock():
+    print("T51: Windows locking retries, times out and releases only acquired locks")
     crt = Mock(LK_NBLCK=2, LK_UNLCK=0)
     lock, unlock = call(ANY, 2, 1), call(ANY, 0, 1)
     busy = PermissionError(errno.EACCES, "busy")
@@ -1201,8 +1253,8 @@ def t49_windows_lock():
         assert json.loads(cache.read_text()) == {"one": url, "two": url}
 
 
-async def t50_cache_failures():
-    print("T50: read failures preserve existing data and routing survives cache failures")
+async def t52_cache_failures():
+    print("T52: read failures preserve existing data and routing survives cache failures")
     reset()
     url = router._stream_url(9981)
     with (
@@ -1224,8 +1276,8 @@ async def t50_cache_failures():
     reset()
 
 
-def t51_conditional_eviction():
-    print("T51: eviction only removes the rejected URL")
+def t53_conditional_eviction():
+    print("T53: eviction only removes the rejected URL")
     old, new = map(router._stream_url, (9981, 9982))
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -1293,12 +1345,14 @@ async def run():
     await t45_schema_diagnostics()
     await t46_subdirectory()
     await t47_rejected_subdirectory()
-    t48_concurrent_writers()
-    t49_windows_lock()
-    await t50_cache_failures()
-    t51_conditional_eviction()
+    t48_probe_timeout_env()
+    await t49_probe_timeout_scope()
+    t50_concurrent_writers()
+    t51_windows_lock()
+    await t52_cache_failures()
+    t53_conditional_eviction()
     print("=" * 55)
-    print("All 51 tests PASSED \u2705")
+    print("All 53 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

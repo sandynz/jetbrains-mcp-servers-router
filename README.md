@@ -127,6 +127,7 @@ If you start another IDE or an IDE restarts on a different port, reconnect the M
 | `JBMCP_DEFAULT_PROJECT` | — | Fallback project path when CWD is unknown |
 | `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP connect timeout in seconds |
 | `JBMCP_READ_TIMEOUT` | `60` | Default HTTP read timeout in seconds; set to `0`, `none`, `off`, or `disabled` to disable |
+| `JBMCP_PROBE_TIMEOUT` | `10` | HTTP read timeout in seconds for routing probes (`get_repositories`) and their handshake; set to `0`, `none`, `off`, or `disabled` to disable |
 | `JBMCP_WRITE_TIMEOUT` | `10` | HTTP write timeout in seconds |
 | `JBMCP_POOL_TIMEOUT` | `5` | HTTP connection-pool timeout in seconds |
 | `JBMCP_TIMEOUT_GRACE` | `5` | Extra seconds added when deriving router timeout from a tool's `timeout` argument |

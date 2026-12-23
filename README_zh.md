@@ -127,6 +127,7 @@ tool_timeout_sec = 600
 | `JBMCP_DEFAULT_PROJECT` | — | CWD 未知时的兜底项目路径 |
 | `JBMCP_CONNECT_TIMEOUT` | `1.5` | HTTP 连接超时时间，单位秒 |
 | `JBMCP_READ_TIMEOUT` | `60` | 默认 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
+| `JBMCP_PROBE_TIMEOUT` | `10` | 路由探测（`get_repositories`）及其握手的 HTTP 读取超时时间，单位秒；设为 `0`、`none`、`off` 或 `disabled` 可禁用 |
 | `JBMCP_WRITE_TIMEOUT` | `10` | HTTP 写入超时时间，单位秒 |
 | `JBMCP_POOL_TIMEOUT` | `5` | HTTP 连接池超时时间，单位秒 |
 | `JBMCP_TIMEOUT_GRACE` | `5` | 从 tool 的 `timeout` 参数推导 router timeout 时额外增加的秒数 |
