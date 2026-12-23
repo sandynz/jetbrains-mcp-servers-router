@@ -6,14 +6,16 @@
 """Unit tests for jetbrains-mcp-servers-router router.py internal logic."""
 
 import asyncio
+import errno
 import json
+import multiprocessing
 import os
 import runpy
 import sys
 import tempfile
 from contextlib import chdir
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import httpx
 
@@ -131,12 +133,16 @@ def t3_cache():
             reset()
             key = router._norm(_fake_path("test_proj"))
             url = router._stream_url(router._PORTS[0])
-            router._route_cache[key] = url
-            router._route_cache["old"] = "http://obsolete.invalid:64342/stream"
-            router._save_cache()
-            router._route_cache.clear()
+            obsolete = router._stream_url(0)
+            router._CACHE_PATH.write_text(json.dumps({key: url, "old": obsolete, "bad": []}))
             router._load_cache()
             assert router._route_cache == {key: url}
+            router._CACHE_PATH.write_text(json.dumps({"other": url, "old": obsolete}))
+            router._save_cache("new", url)
+            assert json.loads(router._CACHE_PATH.read_text()) == {"other": url, "new": url}
+            router._save_cache("other", None)
+            router._save_cache("invalid", obsolete)
+            assert json.loads(router._CACHE_PATH.read_text()) == {"new": url}
             print(f"  {P} saved and reloaded correctly\n")
         finally:
             router._CACHE_PATH = old
@@ -652,7 +658,7 @@ def t23_storage_paths():
                     os.environ["JBMCP_CACHE"] = str(cache)
                 assert router._configured_cache_path() == cache
                 with patch.object(router, "_CACHE_PATH", cache):
-                    router._save_cache()
+                    router._save_cache("project", router._stream_url(router._PORTS[0]))
                     assert cache.is_file()
                     handlers = router._make_log_handlers()
                     try:
@@ -732,7 +738,7 @@ async def t26_concurrent_stale_route():
         assert results == [new, new]
         assert router._route_cache[project] == new
         assert probes == [old, new]
-        save.assert_called_once_with()
+        save.assert_called_once_with(project, new)
     reset()
 
 
@@ -843,7 +849,7 @@ async def t32_rejection():
         assert isinstance(result, RuntimeError)
         assert path not in router._route_cache and router._session_ids[url] == "session"
         probe.assert_awaited_once_with(url, path)
-        save.assert_called_once_with()
+        save.assert_called_once_with(path, None, expected_url=url)
 
 
 async def t33_busy_takeover():
@@ -860,7 +866,7 @@ async def t33_busy_takeover():
     ):
         assert await router._route(path) == new == router._route_cache[path]
         assert [c.args[0] for c in probe.await_args_list] == [old, new]
-        save.assert_called_once_with()
+        save.assert_called_once_with(path, new)
 
 
 async def t34_known_first():
@@ -875,7 +881,7 @@ async def t34_known_first():
     ):
         assert await router._route(".") == a
         assert [c.args[0] for c in probe.await_args_list] == [a, b]
-        save.assert_called_once_with()
+        save.assert_called_once_with(router._norm("."), a)
 
 
 async def t35_fallback():
@@ -978,10 +984,10 @@ def t40_atomic_failure():
             patch.object(router.os, "replace", side_effect=PermissionError) as replace,
             patch.object(router.log, "error") as error,
         ):
-            router._save_cache()
+            router._save_cache("project", router._stream_url(router._PORTS[0]))
             error.assert_called_once()
             assert replace.call_args.args[0].parent == target.parent
-        assert target.read_text() == "{}" and list(target.parent.iterdir()) == [target]
+        assert target.read_text() == "{}" and set(target.parent.iterdir()) == {target, target.with_suffix(".json.lock")}
 
 
 async def t41_timings():
@@ -1169,6 +1175,128 @@ async def t49_probe_timeout_scope():
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
+def _cache_writer(cache, barrier, worker):
+    router._CACHE_PATH = cache
+    router._LOCK_TIMEOUT = 5.0
+    url = router._stream_url(router._PORTS[0])
+    barrier.wait(timeout=30)
+    for i in range(20):
+        router._save_cache(f"{worker}/{i}", url)
+
+
+def t50_concurrent_writers():
+    print("T50: concurrent processes merge independent routes")
+    ctx = multiprocessing.get_context("spawn")
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "cache.json"
+        barrier = ctx.Barrier(4)
+        workers = [ctx.Process(target=_cache_writer, args=(cache, barrier, i)) for i in range(4)]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=60)
+                assert worker.exitcode == 0
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join()
+        url = router._stream_url(router._PORTS[0])
+        assert json.loads(cache.read_text()) == {f"{w}/{i}": url for w in range(4) for i in range(20)}
+
+
+def t51_windows_lock():
+    print("T51: Windows locking retries, times out and releases only acquired locks")
+    crt = Mock(LK_NBLCK=2, LK_UNLCK=0)
+    lock, unlock = call(ANY, 2, 1), call(ANY, 0, 1)
+    busy = PermissionError(errno.EACCES, "busy")
+    url = router._stream_url(router._PORTS[0])
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.object(router, "_CACHE_PATH", Path(tmp) / "cache.json") as cache,
+        patch.dict(sys.modules, msvcrt=crt),
+        patch.object(sys, "platform", "win32"),
+        patch.object(router, "sleep") as sleep,
+        patch.object(router.log, "error") as error,
+    ):
+        cache.with_name(cache.name + ".lock").write_bytes(b"lock")
+        outcomes = Mock(side_effect=[busy, None, None])
+
+        def locking(fd, mode, nbytes):
+            assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+            return outcomes()
+
+        crt.locking.side_effect = locking
+        router._save_cache("one", url)
+        assert crt.locking.call_args_list == [lock, lock, unlock]
+        sleep.assert_called_once()
+        error.assert_not_called()
+
+        crt.reset_mock()
+        outcomes.side_effect = busy
+        with patch.object(router, "_LOCK_TIMEOUT", 0):
+            router._save_cache("timeout", url)
+        assert crt.locking.call_args_list == [lock]
+        error.assert_called_once()
+
+        crt.reset_mock()
+        outcomes.side_effect = OSError(errno.EIO, "lock failed")
+        router._save_cache("failed", url)
+        assert crt.locking.call_args_list == [lock]
+        crt.reset_mock()
+        outcomes.side_effect = [None, OSError("unlock failed")]
+        router._save_cache("two", url)
+        assert crt.locking.call_args_list == [lock, unlock]
+        assert error.call_count == 3
+        assert outcomes.call_count == 7
+        assert json.loads(cache.read_text()) == {"one": url, "two": url}
+
+
+async def t52_cache_failures():
+    print("T52: read failures preserve existing data and routing survives cache failures")
+    reset()
+    url = router._stream_url(9981)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.object(router, "_CACHE_PATH", Path(tmp) / "cache.json") as cache,
+        patch.object(router, "_PORTS", (9981,)),
+        patch.object(router, "_project_matches_at", return_value=router._Match.MATCH),
+        patch.object(router.log, "error") as error,
+    ):
+        cache.write_text(json.dumps({"other": url}))
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            assert await router._route(".") == url
+        error.assert_called_once()
+        assert router._route_cache[router._norm(".")] == url
+        assert json.loads(cache.read_text()) == {"other": url}
+        cache.write_text("{broken")
+        router._save_cache("new", url)
+        assert json.loads(cache.read_text()) == {"new": url}
+    reset()
+
+
+def t53_conditional_eviction():
+    print("T53: eviction only removes the rejected URL")
+    old, new = map(router._stream_url, (9981, 9982))
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.object(router, "_CACHE_PATH", Path(tmp) / "cache.json") as cache,
+        patch.object(router, "_PORTS", (9981, 9982)),
+    ):
+        cache.write_text(json.dumps({"project": old, "other": new}))
+        router._save_cache("project", None, expected_url=old)
+        assert json.loads(cache.read_text()) == {"other": new}
+
+        with patch.object(router, "_replace_cache", wraps=router._replace_cache) as replace:
+            router._save_cache("project", None, expected_url=old)
+            replace.assert_not_called()
+            cache.write_text(json.dumps({"project": new}))
+            router._save_cache("project", None, expected_url=old)
+            replace.assert_not_called()
+            assert json.loads(cache.read_text()) == {"project": new}
+
+
 async def run():
     t1_extract_sse()
     t2_norm()
@@ -1219,8 +1347,12 @@ async def run():
     await t47_rejected_subdirectory()
     t48_probe_timeout_env()
     await t49_probe_timeout_scope()
+    t50_concurrent_writers()
+    t51_windows_lock()
+    await t52_cache_failures()
+    t53_conditional_eviction()
     print("=" * 55)
-    print("All 49 tests PASSED \u2705")
+    print("All 53 tests PASSED \u2705")
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

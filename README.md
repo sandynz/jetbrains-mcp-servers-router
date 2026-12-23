@@ -171,7 +171,7 @@ The route cache lives at `~/.jetbrains-mcp-servers-router/cache.json` (override 
 
 When you set `JBMCP_CACHE`, `router.log` follows the cache file into its directory unless you set `JBMCP_LOG_FILE` separately. On upgrade, the router rebuilds the cache as needed. It leaves files in the previous default directory (`~/.jetbrains-mcp-router/`) in place.
 
-When a mapping changes, the router writes a temporary file in the same directory and atomically replaces the cache. Concurrent processes use last-writer-wins semantics. Set `JBMCP_DEBUG=1` to see the route source, probe count, shared lookups and separate routing and tool timings on stderr.
+When a mapping changes, the router locks a sibling file (`cache.json.lock` by default), merges that change into the latest cache and atomically replaces it using a temporary file in the same directory. If the lock is busy for 0.5 seconds or persistence fails, routing continues with the in-memory cache. Set `JBMCP_DEBUG=1` to see the route source, probe count, shared lookups and separate routing and tool timings on stderr.
 
 ## License
 

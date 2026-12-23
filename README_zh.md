@@ -171,7 +171,7 @@ router_read_timeout_seconds = timeout_milliseconds / 1000 + JBMCP_TIMEOUT_GRACE
 
 自定义 `JBMCP_CACHE` 后，`router.log` 默认跟随缓存文件所在目录。可通过 `JBMCP_LOG_FILE` 单独指定日志路径。升级后，路由器会按需重建缓存，旧目录 `~/.jetbrains-mcp-router/` 中的文件不会自动迁移或删除。
 
-路由映射变化时，路由器在同一目录写入临时文件，再原子替换缓存文件。多个进程同时更新时，以最后一次成功写入为准。设置 `JBMCP_DEBUG=1` 可在 stderr 查看路由来源、探测数量、共享查询标记及路由和工具调用各自的耗时。
+路由映射变化时，路由器先锁定同目录下的锁文件（默认为 `cache.json.lock`），将本次变更合并到最新缓存中，再用同目录的临时文件原子替换缓存文件。等待锁超过 0.5 秒或保存失败时，路由器继续使用内存缓存。设置 `JBMCP_DEBUG=1` 可在 stderr 查看路由来源、探测数量、共享查询标记及路由和工具调用各自的耗时。
 
 ## 许可证
 
